@@ -7,11 +7,7 @@ XavierClaw combines MuJoCo, a Flask robot API, a local Ollama agent, and Foxglov
 ## Demo
 
 [Watch the XavierClaw demo](docs/xavierclaw-demo.mp4)
-
-
-Uploading Untitled - December 03, 2026 at 19.08.58.mp4…
-
-
+https://github.com/user-attachments/assets/7d1f27ab-bded-40cc-8e15-72538dea701c
 
 ## Quick start
 
