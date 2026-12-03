@@ -1,3 +1,7 @@
+
+
+Uploading Untitled - December 03, 2026 at 19.08.58.mp4…
+
 # XavierClaw
 
 **SO-100 robotic arm simulation with local language control and live Foxglove telemetry**
