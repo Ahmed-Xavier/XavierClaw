@@ -5,8 +5,6 @@
 XavierClaw combines MuJoCo, a Flask robot API, a local Ollama agent, and Foxglove. The MuJoCo viewer shows the simulation; Foxglove receives the live scene, robot state, camera feeds, perception, and interaction events.
 
 ## Demo
-
-[Watch the XavierClaw demo](docs/xavierclaw-demo.mp4)
 https://github.com/user-attachments/assets/7d1f27ab-bded-40cc-8e15-72538dea701c
 
 ## Quick start
