@@ -12,6 +12,10 @@ The project is simulation-first. It does not need a cloud AI API, ROS, a databas
 
 https://github.com/user-attachments/assets/7d1f27ab-bded-40cc-8e15-72538dea701c
 
+https://github.com/user-attachments/assets/8ae0ae33-2a7a-4435-b125-439b94f109e6
+
+
+
 ## What it includes
 
 - MuJoCo SO-100 simulation with a desktop viewer, cameras, pick/place routines, and collision inspection.
