@@ -73,6 +73,9 @@ from config import (                   # noqa: E402
     FLASK_URL,
     MAX_AGENT_ROUNDS,
     MAX_TOOL_CALLS_PER_TURN,
+    NVIDIA_API_KEY,
+    NVIDIA_BASE_URL,
+    NVIDIA_MODEL,
     OLLAMA_MODEL,
     OLLAMA_URL,
     TELEGRAM_BOT_TOKEN,
@@ -331,6 +334,25 @@ class ServiceManager:
     def ping_model(self, model: Optional[str] = None) -> Tuple[bool, str]:
         """Stage 3 / plan §9 step 2: lightweight inference ping."""
         target = model or self._current_model
+        if target == NVIDIA_MODEL:
+            if not NVIDIA_API_KEY:
+                return False, "NVIDIA_API_KEY is not set in XavierClaw/.env"
+            try:
+                r = requests.post(
+                    f"{NVIDIA_BASE_URL}/chat/completions",
+                    headers={"Authorization": f"Bearer {NVIDIA_API_KEY}"},
+                    json={"model": NVIDIA_MODEL,
+                          "messages": [{"role": "user", "content": "Reply with OK."}],
+                          "max_tokens": 8},
+                    timeout=90,
+                )
+                if r.status_code == 200 and r.json().get("choices"):
+                    return True, "OK"
+                return False, f"NVIDIA HTTP {r.status_code}: {r.text[:300]}"
+            except requests.exceptions.Timeout:
+                return False, "NVIDIA request timed out"
+            except Exception as exc:
+                return False, str(exc)
         payload = {
             "model": target,
             "messages": [{"role": "user", "content": "hi"}],
@@ -358,6 +380,13 @@ class ServiceManager:
             return [m.get("name", "") for m in r.json().get("models", [])]
         except Exception:
             return []
+
+    def list_selectable_models(self) -> List[str]:
+        """List installed Ollama models and the configured NVIDIA model."""
+        models = self.list_ollama_models()
+        if NVIDIA_API_KEY:
+            models.append(NVIDIA_MODEL)
+        return models
 
     # ------------------------------------------------------------------
     # Flask / MuJoCo subprocess
@@ -1025,9 +1054,10 @@ class TerminalConsole:
         if arg is None:
             # Display mode: list and optionally prompt for change
             print()
-            print(f"  Current model:  ollama/{current}")
+            label = current if current == NVIDIA_MODEL else f"ollama/{current}"
+            print(f"  Current model:  {label}")
             print()
-            models = sm.list_ollama_models()
+            models = sm.list_selectable_models()
             if models:
                 print("  Available models:")
                 for m in models:
@@ -1050,8 +1080,12 @@ class TerminalConsole:
         print(f"\n  Validating model '{arg}'...")
 
         # Step 1: check existence
-        models = sm.list_ollama_models()
-        if models:
+        models = sm.list_selectable_models()
+        if arg == NVIDIA_MODEL:
+            if not NVIDIA_API_KEY:
+                print("  NVIDIA_API_KEY is not set in XavierClaw/.env.")
+                return
+        elif models:
             found = any(m == arg or m.split(":")[0] == arg.split(":")[0] for m in models)
             if not found:
                 print(f"  Model '{arg}' not found in Ollama.")
@@ -1272,7 +1306,8 @@ def run_startup(service: ServiceManager) -> bool:
 
     print()
     print("=" * 52)
-    print(f"  READY  |  Agent: Army  |  Model: {service.current_model}")
+    label = service.current_model if service.current_model == NVIDIA_MODEL else f"ollama/{service.current_model}"
+    print(f"  READY  |  Agent: Army  |  Model: {label}")
     print(f"  Telegram: {tg_status}")
     print("=" * 52)
     print()

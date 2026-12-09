@@ -29,6 +29,16 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip()
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
 OLLAMA_NUM_CTX = int(os.getenv("XAVIERCLAW_NUM_CTX", "8192"))
 
+# Optional NVIDIA NIM endpoint with an OpenAI-compatible chat API.
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+NVIDIA_BASE_URL = os.getenv(
+    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"
+).rstrip("/")
+NVIDIA_MODEL = os.getenv(
+    "NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"
+).strip()
+NVIDIA_TIMEOUT_SECONDS = int(os.getenv("NVIDIA_TIMEOUT_SECONDS", "300"))
+
 # Robot Arm Flask REST Server URL
 # Default local 127.0.0.1:8765, or e.g. http://172.21.96.1:8765
 FLASK_URL = os.getenv("FLASK_URL", "http://127.0.0.1:8765").rstrip("/")

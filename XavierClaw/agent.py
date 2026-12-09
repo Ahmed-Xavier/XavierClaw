@@ -37,6 +37,10 @@ from config import (
     MAX_AGENT_ROUNDS,
     MAX_HISTORY_TURNS,
     MAX_TOOL_CALLS_PER_TURN,
+    NVIDIA_API_KEY,
+    NVIDIA_BASE_URL,
+    NVIDIA_MODEL,
+    NVIDIA_TIMEOUT_SECONDS,
     OLLAMA_MODEL,
     OLLAMA_NUM_CTX,
     OLLAMA_TIMEOUT_SECONDS,
@@ -109,6 +113,8 @@ class RobotArmAgent:
     ):
         self.ollama_url = ollama_url
         self.ollama_model = ollama_model
+        self.provider = "nvidia" if ollama_model == NVIDIA_MODEL else "ollama"
+        self.model = ollama_model
         self.ollama_num_ctx = OLLAMA_NUM_CTX
         self.flask_url = flask_url
         self.tools_schema_path = tools_schema_path
@@ -295,18 +301,58 @@ class RobotArmAgent:
     # -----------------------------------------------------------------------
 
     def _call_ollama(self, messages: List[Dict[str, Any]], round_num: Optional[int] = None, chat_id: int = 0) -> Dict[str, Any]:
-        """Call Ollama /api/chat with native tool calling."""
+        """Call the selected model and normalize its response for the agent loop."""
         if round_num is None:
             round_num = getattr(self, "_current_round", 1)
         t0 = time.time()
 
-        payload = {
-            "model": self.ollama_model,
-            "messages": messages,
-            "tools": self.tools,
-            "stream": False,
-            "options": {"num_ctx": self.ollama_num_ctx},
-        }
+        if self.provider == "nvidia":
+            if not NVIDIA_API_KEY:
+                raise RuntimeError("NVIDIA_API_KEY is missing from XavierClaw/.env.")
+            openai_messages = []
+            for item in messages:
+                converted = {k: v for k, v in item.items() if k != "thinking"}
+                if item.get("role") == "tool":
+                    converted.pop("name", None)
+                if item.get("role") == "assistant" and item.get("tool_calls"):
+                    converted["tool_calls"] = [
+                        {
+                            "id": call.get("id", "call_0"),
+                            "type": "function",
+                            "function": {
+                                "name": call.get("function", {}).get("name", ""),
+                                "arguments": json.dumps(
+                                    call.get("function", {}).get("arguments", {}),
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                        for call in item["tool_calls"]
+                    ]
+                openai_messages.append(converted)
+            payload = {
+                "model": NVIDIA_MODEL,
+                "messages": openai_messages,
+                "tools": self.tools,
+                "stream": False,
+                "max_tokens": 16384,
+                "chat_template_kwargs": {"enable_thinking": True},
+            }
+            url = f"{NVIDIA_BASE_URL}/chat/completions"
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {NVIDIA_API_KEY}",
+            }
+        else:
+            payload = {
+                "model": self.ollama_model,
+                "messages": messages,
+                "tools": self.tools,
+                "stream": False,
+                "options": {"num_ctx": self.ollama_num_ctx},
+            }
+            url = f"{self.ollama_url}/api/chat"
+            headers = {"Content-Type": "application/json"}
         request_id = uuid.uuid4().hex
         request_body = json.dumps(payload, ensure_ascii=False)
 
@@ -318,7 +364,7 @@ class RobotArmAgent:
                 "request_id": request_id,
                 "chat_id": chat_id,
                 "round": round_num,
-                "model": self.ollama_model,
+                "model": self.model,
                 "payload_json_bytes": len(request_body.encode("utf-8")),
                 "message_count": len(messages),
                 "tool_count": len(self.tools or []),
@@ -327,17 +373,48 @@ class RobotArmAgent:
         except Exception:
             pass
 
-        url = f"{self.ollama_url}/api/chat"
         try:
             resp = self.http_session.post(
                 url,
                 data=request_body.encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                timeout=OLLAMA_TIMEOUT_SECONDS,
+                headers=headers,
+                timeout=(NVIDIA_TIMEOUT_SECONDS if self.provider == "nvidia" else OLLAMA_TIMEOUT_SECONDS),
             )
             if resp.status_code != 200:
-                raise RuntimeError(f"Ollama returned HTTP {resp.status_code}: {resp.text}")
+                raise RuntimeError(f"{self.provider} returned HTTP {resp.status_code}: {resp.text}")
             resp_data = resp.json()
+
+            if self.provider == "nvidia":
+                choice = (resp_data.get("choices") or [{}])[0]
+                openai_msg = choice.get("message") or {}
+                normalized_calls = []
+                for call in openai_msg.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    arguments = function.get("arguments", "{}")
+                    if isinstance(arguments, str):
+                        try:
+                            arguments = json.loads(arguments)
+                        except json.JSONDecodeError:
+                            arguments = {}
+                    normalized_calls.append({
+                        "id": call.get("id", "call_0"),
+                        "function": {
+                            "name": function.get("name", ""),
+                            "arguments": arguments,
+                        },
+                    })
+                resp_data = {
+                    "message": {
+                        "role": "assistant",
+                        "content": openai_msg.get("content") or "",
+                        "tool_calls": normalized_calls,
+                        "thinking": openai_msg.get("reasoning_content", ""),
+                    },
+                    "done_reason": choice.get("finish_reason"),
+                    "done": True,
+                    "prompt_eval_count": (resp_data.get("usage") or {}).get("prompt_tokens"),
+                    "eval_count": (resp_data.get("usage") or {}).get("completion_tokens"),
+                }
 
             duration_ms = round((time.time() - t0) * 1000.0, 2)
             try:
@@ -356,7 +433,7 @@ class RobotArmAgent:
                     "request_id": request_id,
                     "chat_id": chat_id,
                     "round": round_num,
-                    "model": self.ollama_model,
+                    "model": self.model,
                     "client_duration_ms": duration_ms,
                     "response": resp_data,
                 })
@@ -364,7 +441,7 @@ class RobotArmAgent:
                     "request_id": request_id,
                     "chat_id": chat_id,
                     "round": round_num,
-                    "model": self.ollama_model,
+                    "model": self.model,
                     "context_limit": self.ollama_num_ctx,
                     "input_tokens": prompt_tokens,
                     "output_tokens": output_tokens,
@@ -388,13 +465,15 @@ class RobotArmAgent:
                 army_log.log("/army/llm_response", "error", {
                     "request_id": request_id,
                     "chat_id": chat_id,
-                    "model": self.ollama_model,
+                    "model": self.model,
                     "round": round_num,
                     "ms": duration_ms,
                     "error": str(exc),
                 })
             except Exception:
                 pass
+            if self.provider == "nvidia":
+                raise RuntimeError(f"Cannot reach NVIDIA endpoint at {NVIDIA_BASE_URL}.")
             raise RuntimeError(f"Cannot reach Ollama at {self.ollama_url}. Is Ollama running?")
         except requests.exceptions.Timeout as exc:
             duration_ms = round((time.time() - t0) * 1000.0, 2)
@@ -410,7 +489,8 @@ class RobotArmAgent:
                 })
             except Exception:
                 pass
-            raise RuntimeError(f"Ollama request timed out after {OLLAMA_TIMEOUT_SECONDS}s.")
+            timeout = NVIDIA_TIMEOUT_SECONDS if self.provider == "nvidia" else OLLAMA_TIMEOUT_SECONDS
+            raise RuntimeError(f"{self.provider} request timed out after {timeout}s.")
         except Exception as exc:
             duration_ms = round((time.time() - t0) * 1000.0, 2)
             try:
