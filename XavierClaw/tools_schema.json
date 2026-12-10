@@ -20,7 +20,11 @@
             "description": "Z coordinate in meters (height above table, reachable: 0.00 to 0.35)."
           }
         },
-        "required": ["x", "y", "z"]
+        "required": [
+          "x",
+          "y",
+          "z"
+        ]
       }
     }
   },
@@ -62,7 +66,57 @@
             "description": "Z coordinate in meters (pad surface: 0.015)."
           }
         },
-        "required": ["x", "y", "z"]
+        "required": [
+          "x",
+          "y",
+          "z"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "stack",
+      "description": "Stack one cube on top of another with the built-in deterministic side-grasp routine. It picks the cube from the side, measures how it sits in the jaws, computes the tower height from the cubes' own size and live position, places it on top, and verifies the result physically. ALWAYS use this (never pick + place) to put a cube on another cube. Errors: BLOCKED_PATH (another cube is in the way - name given), MISALIGNED_GRASP, TARGET_OCCUPIED (something is already on top - stack on that one instead), GRASP_LOST, STACK_FAILED. success=true means the cube is physically sitting on the target (result.stacked=true).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cube": {
+            "type": "string",
+            "description": "Cube to move, e.g. 'red_cube', 'green_cube', 'yellow_cube' (or cube_1/cube_2/cube_3)."
+          },
+          "on": {
+            "type": "string",
+            "description": "Cube to stack it on (the current top of the tower)."
+          }
+        },
+        "required": [
+          "cube",
+          "on"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "build_tower",
+      "description": "Build a whole tower in one call. 'order' lists the cubes from BOTTOM to TOP. Runs stack() for each level and stops at the first failure, telling you which cubes were built. Use this when the user asks for a tower of 2 or 3 cubes. If a level fails with BLOCKED_PATH, a cube stands in the arm's way: name it to the user and reorder or move it.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cubes from bottom to top, e.g. ['yellow_cube','red_cube','green_cube']."
+          }
+        },
+        "required": [
+          "order"
+        ]
       }
     }
   },
@@ -79,7 +133,9 @@
             "description": "Gripper openness: 0.0 (fully open) to 1.0 (fully closed)."
           }
         },
-        "required": ["value"]
+        "required": [
+          "value"
+        ]
       }
     }
   },
@@ -141,7 +197,11 @@
         "properties": {
           "name": {
             "type": "string",
-            "enum": ["A", "B", "C"],
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ],
             "description": "Scenario: 'A' (place right), 'B' (place left), 'C' (inspection wave)."
           },
           "target": {
@@ -149,7 +209,9 @@
             "description": "Target object to manipulate in scenario A or B (default: 'cube')."
           }
         },
-        "required": ["name"]
+        "required": [
+          "name"
+        ]
       }
     }
   },

@@ -47,6 +47,10 @@ FLASK_URL = os.getenv("FLASK_URL", "http://127.0.0.1:8765").rstrip("/")
 # in the current simulation.  60 s avoids premature timeout failures.
 FLASK_TIMEOUT_SECONDS = int(os.getenv("FLASK_TIMEOUT_SECONDS", "60"))
 
+# stack / build_tower run several pick-and-place cycles in one call (rendered sim is real-time),
+# so they need a much longer HTTP timeout than a single move.
+FLASK_LONG_TIMEOUT_SECONDS = int(os.getenv("FLASK_LONG_TIMEOUT_SECONDS", "600"))
+
 # Reachable Envelope (physical safety limits in meters)
 # Coordinates outside this envelope are strictly REJECTED (never silently clamped).
 REACHABLE_ENVELOPE = {
@@ -64,18 +68,18 @@ VALID_SCENARIOS = {"A", "B", "C"}
 # Known workspace landmark targets (semantic world model)
 # The agent can refer to these by name; resolve_semantic_target() expands them.
 KNOWN_POSITIONS = {
-    "right_pad":   {"x": 0.15,  "y": -0.18, "z": 0.015},
-    "left_pad":    {"x": -0.15, "y": -0.18, "z": 0.015},
+    "right_pad":   {"x": 0.15,  "y": -0.18, "z": 0.012},
+    "left_pad":    {"x": -0.15, "y": -0.18, "z": 0.012},
     "home_hover":  {"x": 0.0,   "y": -0.20, "z": 0.16},
-    "cube":        {"x": 0.0,   "y": -0.22, "z": 0.015},
-    "cube_1":      {"x": 0.0,   "y": -0.22, "z": 0.015},
-    "red_cube":    {"x": 0.0,   "y": -0.22, "z": 0.015},
-    "cube_2":      {"x": -0.08, "y": -0.22, "z": 0.015},
-    "green_cube":  {"x": -0.08, "y": -0.22, "z": 0.015},
-    "cube_3":      {"x": 0.0,   "y": -0.26, "z": 0.015},
-    "yellow_cube": {"x": 0.0,   "y": -0.26, "z": 0.015},
-    "sphere":      {"x": 0.08,  "y": -0.22, "z": 0.014},
-    "blue_sphere": {"x": 0.08,  "y": -0.22, "z": 0.014},
+    "cube":        {"x": 0.0,   "y": -0.22, "z": 0.012},
+    "cube_1":      {"x": 0.0,   "y": -0.22, "z": 0.012},
+    "red_cube":    {"x": 0.0,   "y": -0.22, "z": 0.012},
+    "cube_2":      {"x": -0.110, "y": -0.191, "z": 0.012},
+    "green_cube":  {"x": -0.110, "y": -0.191, "z": 0.012},
+    "cube_3":      {"x": 0.110,  "y": -0.191, "z": 0.012},
+    "yellow_cube": {"x": 0.110,  "y": -0.191, "z": 0.012},
+    "sphere":      {"x": 0.190,  "y": -0.110, "z": 0.014},
+    "blue_sphere": {"x": 0.190,  "y": -0.110, "z": 0.014},
 }
 
 # ---------------------------------------------------------------------------

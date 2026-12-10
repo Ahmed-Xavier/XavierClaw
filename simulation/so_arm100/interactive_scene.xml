@@ -48,28 +48,28 @@
     <geom name="apriltag_3" type="box" size="0.02 0.02 0.0005" pos="0.28 -0.33 0.0006" material="apriltag_mat_3" contype="0" conaffinity="0"/>
 
     <!-- Manipulatable Cube 1 (Red) -->
-    <body name="red_cube" pos="0 -0.22 0.015">
+    <body name="red_cube" pos="0.000 -0.220 0.012" quat="1.0000 0 0 0.0000">
       <joint type="free"/>
       <geom name="cube_geom" type="box" size="0.012 0.012 0.012" material="cube_mat" density="400"
             friction="2.0 0.1 0.005" solimp="2 1 0.01" solref="0.01 1"/>
     </body>
 
     <!-- Manipulatable Cube 2 (Green) -->
-    <body name="green_cube" pos="-0.08 -0.22 0.015">
+    <body name="green_cube" pos="-0.110 -0.191 0.012" quat="0.9659 0 0 -0.2588">
       <joint type="free"/>
       <geom name="green_cube_geom" type="box" size="0.012 0.012 0.012" material="green_cube_mat" density="400"
             friction="2.0 0.1 0.005" solimp="2 1 0.01" solref="0.01 1"/>
     </body>
 
     <!-- Manipulatable Cube 3 (Yellow) -->
-    <body name="yellow_cube" pos="0 -0.26 0.015">
+    <body name="yellow_cube" pos="0.110 -0.191 0.012" quat="0.9659 0 0 0.2588">
       <joint type="free"/>
       <geom name="yellow_cube_geom" type="box" size="0.012 0.012 0.012" material="yellow_cube_mat" density="400"
             friction="2.0 0.1 0.005" solimp="2 1 0.01" solref="0.01 1"/>
     </body>
 
     <!-- Manipulatable Sphere -->
-    <body name="blue_sphere" pos="0.08 -0.22 0.014">
+    <body name="blue_sphere" pos="0.190 -0.110 0.014">
       <joint type="free"/>
       <geom name="sphere_geom" type="sphere" size="0.014" material="sphere_mat" density="400"
             friction="2.0 0.1 0.02" solimp="2 1 0.01" solref="0.01 1"/>

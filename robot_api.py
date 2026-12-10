@@ -74,6 +74,17 @@ MOVE_TOLERANCE_M = 0.02
 # a pick successful via the position heuristic.
 GRASP_LIFT_THRESHOLD_M = 0.025
 
+# Side-grasp / stacking parameters
+SIDE_APPROACH_M = 0.06         # standoff distance before sliding in horizontally
+CORRIDOR_HALF_WIDTH_M = 0.035  # open jaws + margin, each side of the approach line
+GRASP_YAW_TOL_DEG = 15.0       # max rotation of a cube relative to the jaws (measured in sim)
+STACK_CLEARANCE_M = 0.008      # gap left under a cube before it is released (covers jaw tilt and IK error)
+IK_LEVEL_WEIGHT = 0.08         # metres of position error traded for 1.0 of gripper tilt (axis_z)
+IK_LEVEL_MAX_ERR_M = 0.004     # a level solution is accepted if it still hits the target within this
+HOLD_TEST_STEPS = 150          # physics steps the lifted object must stay in the jaws
+STACK_XY_TOL_M = 0.008         # a stacked cube must sit within this of the tower axis
+STACK_Z_TOL_M = 0.005          # ... and within this of the expected height
+
 
 class RobotAPI:
     def __init__(self, render=True, camera_width=640, camera_height=480, viewer=None):
@@ -198,8 +209,43 @@ class RobotAPI:
             else:
                 time.sleep(0.01)
 
-    def _solve_ik(self, target_pos, q_seed=None, max_iter=80):
-        """Solve 5-DOF IK for the SO-100 arm to position the grasp site at target_pos."""
+    def _wait_physics(self, n_steps):
+        """Let physics run for n_steps with the arm held still.
+
+        Marks the arm busy so the viewer's background thread does not step the same
+        MjData at the same time (two threads stepping at once crashes MuJoCo or doubles
+        the simulation speed).  Always use this instead of a bare mj_step loop.
+        """
+        self._busy_moving = True
+        try:
+            dt = self.model.opt.timestep
+            for k in range(int(n_steps)):
+                mujoco.mj_step(self.model, self.data)
+                if self._render and k % 3 == 0:
+                    self._sync()
+                    time.sleep(dt * 1.2)
+        finally:
+            self._busy_moving = False
+
+    def _solve_ik(self, target_pos, q_seed=None, max_iter=80, level=True):
+        """Solve 5-DOF IK for the SO-100 arm to position the grasp site at target_pos.
+
+        level=True also asks for a LEVEL gripper (approach axis horizontal).  Position-only
+        IK leaves the wrist pitch free, so the gripper ended up tilted ~20 deg and a cube
+        held in it was released tilted and tumbled off the tower.  The level target is a
+        soft term: if the position cannot be met with a level gripper, the plain
+        position-only solution is returned instead.
+        Returns (q[5], position_error_m).
+        """
+        if level:
+            q_lvl, d_lvl = self._solve_ik_core(target_pos, q_seed, max_iter, level=True)
+            if d_lvl <= IK_LEVEL_MAX_ERR_M:
+                return q_lvl, d_lvl
+            q_pos, d_pos = self._solve_ik_core(target_pos, q_seed, max_iter, level=False)
+            return (q_lvl, d_lvl) if d_lvl <= d_pos else (q_pos, d_pos)
+        return self._solve_ik_core(target_pos, q_seed, max_iter, level=False)
+
+    def _solve_ik_core(self, target_pos, q_seed, max_iter, level):
         if q_seed is None:
             theta = np.arctan2(target_pos[0], -target_pos[1])
             q = np.array([theta, -1.38, 1.79, 1.34, 0.0], dtype=np.float64)
@@ -208,28 +254,37 @@ class RobotAPI:
 
         best_q = q.copy()
         best_dist = 1e9
+        best_cost = 1e9
+        n_rows = 4 if level else 3
 
-        for _ in range(max_iter):
+        for _ in range(max_iter * (2 if level else 1)):
             self._ik_data.qpos[:5] = q
             mujoco.mj_forward(self.model, self._ik_data)
             curr_pos = self._ik_data.site_xpos[self._site_id]
             err = target_pos - curr_pos
-            dist = np.linalg.norm(err)
+            dist = float(np.linalg.norm(err))
+            axis = self._ik_data.site_xmat[self._site_id].reshape(3, 3)[:, 0]   # site x axis
+            tilt = float(axis[2])                                                # 0 = level
 
-            if dist < best_dist:
-                best_dist = dist
-                best_q = q.copy()
+            cost = dist + (IK_LEVEL_WEIGHT * abs(tilt) if level else 0.0)
+            if cost < best_cost:
+                best_cost, best_dist, best_q = cost, dist, q.copy()
 
-            if dist < 5e-4:
+            if dist < 5e-4 and (not level or abs(tilt) < 0.01):
                 break
 
             jacp = np.zeros((3, self.model.nv))
             jacr = np.zeros((3, self.model.nv))
             mujoco.mj_jacSite(self.model, self._ik_data, jacp, jacr, self._site_id)
             J = jacp[:, :5]
+            e = err
+            if level:
+                d_tilt = np.cross(jacr[:, :5].T, axis)[:, 2]          # d(axis_z)/dq
+                J = np.vstack([J, IK_LEVEL_WEIGHT * d_tilt])
+                e = np.append(err, IK_LEVEL_WEIGHT * (0.0 - tilt))
 
             lambda_val = 1e-4 if dist < 0.02 else 1e-3
-            dq = J.T @ np.linalg.inv(J @ J.T + lambda_val * np.eye(3)) @ err
+            dq = J.T @ np.linalg.inv(J @ J.T + lambda_val * np.eye(n_rows)) @ e
             q += np.clip(dq * 0.4, -0.1, 0.1)
 
             for j in range(5):
@@ -722,6 +777,10 @@ class RobotAPI:
                 error_message=f"Target object '{target}' not found in simulation.",
             )
 
+        ok, pf_code, pf_msg = self._grasp_preflight(obj_name, approach_dist=approach_dist)
+        if not ok:
+            return self._make_result("pick", error_code=pf_code, error_message=pf_msg)
+
         obj_pos = self.data.xpos[obj_body_id].copy()
         x, y, z = obj_pos[0], obj_pos[1], obj_pos[2]
 
@@ -792,9 +851,14 @@ class RobotAPI:
 
         # Phase 4 — Position-heuristic grasp verification
         # Check whether the object actually rose with the arm.
+        # Hold test: let the lifted object hang in the jaws for a moment; a weak grasp
+        # (e.g. a cube pinched by its corners) lets go here instead of during the carry.
+        self._wait_physics(HOLD_TEST_STEPS)
         obj_z_after = float(self.data.xpos[obj_body_id][2])
         obj_z_delta = obj_z_after - obj_z_before
-        grasp_verified = obj_z_delta >= GRASP_LIFT_THRESHOLD_M
+        still_in_jaws = float(np.linalg.norm(
+            self.data.xpos[obj_body_id] - self.data.site_xpos[self._site_id])) <= 0.045
+        grasp_verified = obj_z_delta >= GRASP_LIFT_THRESHOLD_M and still_in_jaws
 
         print(f"[robot_api] {obj_name.capitalize()} Z: before={obj_z_before:.4f} after={obj_z_after:.4f} "
               f"delta={obj_z_delta:.4f} verified={grasp_verified}")
@@ -862,13 +926,18 @@ class RobotAPI:
                 error_message=f"Held object '{held_obj}' not found in simulation.",
             )
 
+        # The object centre is not at the gripper site: measure the live offset and
+        # move the SITE so that the OBJECT CENTRE ends up at (x, y, z).
+        off = self.data.xpos[obj_id] - self.data.site_xpos[self._site_id]
+        sx, sy, sz = float(x - off[0]), float(y - off[1]), float(z - off[2])
+
         print(f"[robot_api] Placing {held_obj} at ({x:+.3f}, {y:+.3f}, {z:+.3f})...")
-        self.move_to(x, y, z + hover_height, steps=steps)
-        self.move_to(x, y, z, steps=steps)
+        self.move_to(sx, sy, sz + hover_height, steps=steps)
+        self.move_to(sx, sy, sz, steps=steps)
         self.gripper(0.0, steps=50)   # Open gripper — release
         self._holding = False          # Authoritative: object released
         self._held_object = None
-        self.move_to(x, y, z + hover_height, steps=steps)
+        self.move_to(sx, sy, sz + hover_height, steps=steps)
 
         # Measure actual object position after release
         obj_pos = self.data.xpos[obj_id].copy()
@@ -882,6 +951,300 @@ class RobotAPI:
                          round(float(obj_pos[1]), 4),
                          round(float(obj_pos[2]), 4)],
             "target_error": round(target_error, 4),
+        })
+
+    # ------------------------------------------------------------------ #
+    # Stacking — deterministic side-grasp skills (stack / build_tower)
+    # ------------------------------------------------------------------ #
+    # The LLM only chooses WHAT to stack.  Everything numeric (heights, in-hand
+    # offset, approach corridor, verification) is computed here from live state.
+
+    def _object_dims(self, name):
+        """Half-sizes (hx, hy, hz) of a registered object, read from its collision geometry.
+
+        Nothing is hard-coded: a box returns its half extents, a sphere its radius.
+        (With a real depth camera the same number comes from the object's top-surface
+        z when it rests on the table: height = z_top, half = z_top / 2.)
+        """
+        canon, _ = self._resolve_object_target(name)
+        gid = self._registered_objects[canon]["geom_id"]
+        size = np.array(self.model.geom_size[gid], dtype=np.float64)
+        if int(self.model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_BOX):
+            return {"shape": "box", "half": size[:3].copy()}
+        return {"shape": "sphere", "half": np.array([size[0]] * 3)}
+
+    def _object_yaw_deg(self, body_id):
+        """Yaw of a box about world Z, folded to [-45, 45] (a cube repeats every 90 deg)."""
+        R = self.data.xmat[body_id].reshape(3, 3)
+        yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
+        return float(((yaw + 45.0) % 90.0) - 45.0)
+
+    def _object_on_top_of(self, name):
+        """Name of an object resting on top of `name`, or None."""
+        canon, bid = self._resolve_object_target(name)
+        h = self._object_dims(canon)["half"][2]
+        base = self.data.xpos[bid]
+        for other, info in self._registered_objects.items():
+            if other == canon:
+                continue
+            p = self.data.xpos[info["body_id"]]
+            ho = self._object_dims(other)["half"][2]
+            if np.linalg.norm(p[:2] - base[:2]) < STACK_XY_TOL_M * 2.5 and (p[2] - base[2]) > (h + 0.5 * ho):
+                return other
+        return None
+
+    def _objects_below(self, name):
+        """Names of the objects forming the tower under `name` (same x,y, lower z)."""
+        canon, bid = self._resolve_object_target(name)
+        base = self.data.xpos[bid]
+        below = set()
+        for other, info in self._registered_objects.items():
+            if other == canon:
+                continue
+            p = self.data.xpos[info["body_id"]]
+            if np.linalg.norm(p[:2] - base[:2]) < STACK_XY_TOL_M * 2.5 and p[2] < base[2] - 0.01:
+                below.add(other)
+        return below
+
+    def _corridor_blockers(self, center_xy, ignore, approach_dist=0.06):
+        """Objects standing in the side-approach corridor of a grasp or a placement.
+
+        The corridor is the strip between the arm base and `center_xy`, as wide as the
+        open jaws.  Anything inside it would be hit by the jaws on the way in.
+        """
+        center_xy = np.asarray(center_xy, dtype=np.float64)[:2]
+        n = np.linalg.norm(center_xy)
+        direction = center_xy / n if n > 1e-6 else np.array([0.0, -1.0])
+        perp = np.array([-direction[1], direction[0]])
+        blockers = []
+        for other, info in self._registered_objects.items():
+            if other in ignore:
+                continue
+            p = self.data.xpos[info["body_id"]]
+            v = p[:2] - center_xy
+            along = float(v @ direction)
+            lateral = abs(float(v @ perp))
+            half = float(np.max(self._object_dims(other)["half"][:2]))
+            if -(approach_dist + 0.03) <= along <= 0.03 and lateral < CORRIDOR_HALF_WIDTH_M + half:
+                blockers.append(other)
+        return blockers
+
+    def _grasp_preflight(self, canon, approach_dist=0.06):
+        """Check, BEFORE moving, that a side grasp of `canon` can work.
+
+        Returns (ok, error_code, error_message).
+        """
+        bid = self._registered_objects[canon]["body_id"]
+        pos = self.data.xpos[bid].copy()
+
+        blockers = self._corridor_blockers(pos[:2], ignore={canon}, approach_dist=approach_dist)
+        if blockers:
+            return (False, "BLOCKED_PATH",
+                    f"{blockers[0]} is in the way of the side approach to {canon}. "
+                    f"Pick or move {blockers[0]} first.")
+
+        covered = self._object_on_top_of(canon)
+        if covered:
+            return False, "OBJECT_COVERED", f"{covered} is resting on {canon}."
+
+        if self._object_dims(canon)["shape"] == "box":
+            q, _ = self._solve_ik(pos.copy())          # pan joint angle at the grasp point
+            pan_deg = float(np.degrees(q[0]))
+            yaw_deg = self._object_yaw_deg(bid)
+            mis = abs(((yaw_deg - pan_deg + 45.0) % 90.0) - 45.0)
+            if mis > GRASP_YAW_TOL_DEG:
+                return (False, "MISALIGNED_GRASP",
+                        f"{canon} is rotated {mis:.0f} deg relative to the jaws "
+                        f"(max {GRASP_YAW_TOL_DEG:.0f}). The jaws would catch its corners.")
+
+        direction = np.array([pos[0], pos[1], 0.0])
+        n = np.linalg.norm(direction)
+        direction = direction / n if n > 1e-6 else np.array([0.0, -1.0, 0.0])
+        for pt in (pos - direction * approach_dist, pos, pos + np.array([0, 0, 0.08])):
+            ok, code, msg, _ = self._validate_target(*pt)
+            if not ok:
+                return False, code, f"Side grasp of {canon}: {msg}"
+        return True, None, None
+
+    def _side_release(self, goal_center, off, steps=80):
+        """Carry the held object to `goal_center` and release it by sliding in from the side.
+
+        goal_center : where the OBJECT CENTRE must end up.
+        off         : live offset (object centre - gripper site) measured after the grasp.
+        Returns (ok, step_name, move_result).
+        """
+        site_goal = np.asarray(goal_center, dtype=np.float64) - off
+        d = np.array([goal_center[0], goal_center[1]], dtype=np.float64)
+        n = np.linalg.norm(d)
+        d = d / n if n > 1e-6 else np.array([0.0, -1.0])
+        standoff = site_goal.copy()
+        standoff[:2] -= d * SIDE_APPROACH_M
+        carry_z = max(float(self.data.site_xpos[self._site_id][2]), float(site_goal[2]) + 0.05)
+
+        # Slow moves while a cube hangs in the jaws: fast swings fling it out.
+        plan = [
+            ("carry", (standoff[0], standoff[1], carry_z), steps * 3),
+            ("descend", (standoff[0], standoff[1], site_goal[2]), steps * 3),
+            ("slide_in", tuple(site_goal), steps * 2),
+        ]
+        for step_name, pt, n_steps in plan:
+            res = self.move_to(*pt, steps=n_steps)
+            if not res["success"]:
+                return False, step_name, res
+            if not self._verify_and_update_holding():
+                return False, step_name, self._make_result(
+                    "move_to", error_code="GRASP_LOST",
+                    error_message="The object slipped out of the jaws during the carry.")
+
+        self._wait_physics(60)                   # let the cube settle on the tower
+
+        self.gripper(0.0, steps=50)              # release
+        self._holding = False
+        self._held_object = None
+
+        for step_name, pt, n_steps in (("retract", (standoff[0], standoff[1], site_goal[2]), steps * 2),
+                                       ("clear", (standoff[0], standoff[1], carry_z), steps)):
+            res = self.move_to(*pt, steps=n_steps)
+            if not res["success"]:
+                return False, step_name, res
+        return True, "done", None
+
+    def stack(self, cube, on, steps=80):
+        """Pick `cube` from the side and set it on top of `on`, then verify the result.
+
+        Deterministic: all heights come from the objects' own geometry and live
+        positions, the in-hand offset is measured after the grasp, and the result is
+        checked against the physical outcome (not against the commands).
+        """
+        self._verify_and_update_holding()
+        if self._holding:
+            return self._make_result("stack", error_code="INVALID_STATE",
+                                     error_message=f"Robot is already holding {self._held_object}.")
+
+        c_name, c_id = self._resolve_object_target(cube)
+        b_name, b_id = self._resolve_object_target(on)
+        if c_name is None or b_name is None:
+            missing = cube if c_name is None else on
+            return self._make_result("stack", error_code="OBJECT_NOT_FOUND",
+                                     error_message=f"Object '{missing}' not found in simulation.")
+        if c_name == b_name:
+            return self._make_result("stack", error_code="INVALID_ARGUMENT",
+                                     error_message="Cannot stack an object on itself.")
+        c_dims, b_dims = self._object_dims(c_name), self._object_dims(b_name)
+        if c_dims["shape"] != "box" or b_dims["shape"] != "box":
+            return self._make_result("stack", error_code="STACK_UNSUPPORTED",
+                                     error_message="Only boxes can be stacked (a sphere would roll off).")
+        occupant = self._object_on_top_of(b_name)
+        if occupant:
+            return self._make_result("stack", error_code="TARGET_OCCUPIED",
+                                     error_message=f"{occupant} is already on top of {b_name}.")
+
+        # ---- the goal is checked before anything moves -----------------------------
+        origin = self.data.xpos[c_id].copy()
+        base_pos = self.data.xpos[b_id].copy()
+        stack_dz = float(b_dims["half"][2] + c_dims["half"][2])
+        goal = base_pos + np.array([0.0, 0.0, stack_dz + STACK_CLEARANCE_M])
+
+        blockers = self._corridor_blockers(goal[:2], ignore={c_name, b_name} | self._objects_below(b_name),
+                                            approach_dist=SIDE_APPROACH_M)
+        if blockers:
+            return self._make_result("stack", error_code="BLOCKED_PATH",
+                                     error_message=f"{blockers[0]} is in the way of the approach to {b_name}.")
+        for pt in (goal, goal + np.array([0, 0, 0.05])):
+            ok, code, msg, _ = self._validate_target(*pt)
+            if not ok:
+                return self._make_result("stack", error_code=code,
+                                         error_message=f"Tower position for {b_name}: {msg}")
+
+        # ---- 1. side grasp ---------------------------------------------------------
+        # Start from the raised home pose: swinging straight from the tower to the next
+        # cube at low height can sweep through it and knock it over.
+        self.reset_home(steps=steps * 2)
+        pick_res = self.pick(c_name)
+        if not pick_res["success"]:
+            err = pick_res.get("error") or {}
+            return self._make_result("stack", result={"failed_step": "pick", "cube": c_name, "on": b_name},
+                                     error_code=err.get("code", "EXECUTION_FAILED"),
+                                     error_message=f"Pick of {c_name} failed: {err.get('message')}")
+
+        # ---- 2. measure where the cube really sits in the jaws ----------------------
+        eef = self.data.site_xpos[self._site_id].copy()
+        off = self.data.xpos[c_id].copy() - eef
+
+        # ---- 3. re-read the tower (live) and place from the side -------------------
+        base_pos = self.data.xpos[b_id].copy()
+        goal = base_pos + np.array([0.0, 0.0, stack_dz + STACK_CLEARANCE_M])
+        ok, step, mres = self._side_release(goal, off, steps=steps)
+        if not ok:
+            # Never leave the cube in the air: try to put it back where it was.
+            back_ok, _, _ = self._side_release(origin + np.array([0, 0, STACK_CLEARANCE_M]), off, steps=steps)
+            merr = (mres or {}).get("error") or {}
+            return self._make_result(
+                "stack",
+                result={"failed_step": step, "cube": c_name, "on": b_name, "returned_to_origin": bool(back_ok)},
+                error_code=merr.get("code", "EXECUTION_FAILED"),
+                error_message=f"Placing {c_name} on {b_name} failed at '{step}': {merr.get('message')}")
+
+        # ---- 4. verify the PHYSICAL outcome ---------------------------------------
+        self._wait_physics(80)
+        cube_pos = self.data.xpos[c_id].copy()
+        base_now = self.data.xpos[b_id].copy()
+        rel = cube_pos - base_now
+        xy_err = float(np.linalg.norm(rel[:2]))
+        z_err = float(rel[2] - stack_dz)
+        base_moved = float(np.linalg.norm(base_now - base_pos))
+        stacked = xy_err <= STACK_XY_TOL_M and abs(z_err) <= STACK_Z_TOL_M and base_moved <= 0.005
+
+        detail = {
+            "stacked": bool(stacked),
+            "cube": c_name,
+            "on": b_name,
+            "cube_position": [round(float(v), 4) for v in cube_pos],
+            "tower_top_z": round(float(cube_pos[2] + c_dims["half"][2]), 4),
+            "xy_error_mm": round(xy_err * 1000, 1),
+            "height_error_mm": round(z_err * 1000, 1),
+            "in_hand_offset_mm": [round(float(v) * 1000, 1) for v in off],
+        }
+        if not stacked:
+            return self._make_result(
+                "stack", result=detail, error_code="STACK_FAILED",
+                error_message=(f"{c_name} ended {xy_err*1000:.0f} mm off-centre and "
+                               f"{z_err*1000:+.0f} mm in height relative to {b_name}; it did not stay on the tower."))
+        return self._make_result("stack", result=detail)
+
+    def build_tower(self, order, steps=80):
+        """Build a tower from `order` (bottom first, top last) with one stack() per level."""
+        if not isinstance(order, (list, tuple)) or len(order) < 2:
+            return self._make_result("build_tower", error_code="INVALID_ARGUMENT",
+                                     error_message="Give at least two objects, bottom first.")
+        canon = []
+        for item in order:
+            c, _ = self._resolve_object_target(item)
+            if c is None:
+                return self._make_result("build_tower", error_code="OBJECT_NOT_FOUND",
+                                         error_message=f"Object '{item}' not found in simulation.")
+            canon.append(c)
+        if len(set(canon)) != len(canon):
+            return self._make_result("build_tower", error_code="INVALID_ARGUMENT",
+                                     error_message="Each object can appear only once.")
+
+        built, levels = [canon[0]], []
+        for i in range(1, len(canon)):
+            res = self.stack(canon[i], on=canon[i - 1], steps=steps)
+            if not res["success"]:
+                err = res.get("error") or {}
+                return self._make_result(
+                    "build_tower",
+                    result={"built": list(built), "failed_level": i + 1, "levels": levels},
+                    error_code=err.get("code", "STACK_FAILED"),
+                    error_message=f"Level {i + 1} ({canon[i]} on {canon[i-1]}) failed: {err.get('message')} "
+                                  f"Tower so far: {' < '.join(built)}.")
+            built.append(canon[i])
+            levels.append(res["result"])
+        return self._make_result("build_tower", result={
+            "built": list(built),
+            "tower_height_m": levels[-1]["tower_top_z"],
+            "levels": levels,
         })
 
     def reset_home(self, steps=80):

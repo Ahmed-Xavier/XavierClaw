@@ -30,6 +30,7 @@ import requests
 
 from config import (
     FLASK_TIMEOUT_SECONDS,
+    FLASK_LONG_TIMEOUT_SECONDS,
     FLASK_URL,
     GRIPPER_RANGE,
     KNOWN_POSITIONS,
@@ -68,7 +69,21 @@ FAILURE_FINAL_RESPONSE_FAILED = "FINAL_RESPONSE_FAILED"  # action OK, LLM reply 
 
 # Tool classification: observation probes vs motor actions
 OBSERVATION_TOOLS = {"state", "camera", "collisions"}
-PHYSICAL_ACTION_TOOLS = {"move_to", "pick", "place", "gripper", "reset_home", "go_home", "scenario"}
+PHYSICAL_ACTION_TOOLS = {"move_to", "pick", "place", "gripper", "reset_home", "go_home", "scenario",
+                         "stack", "build_tower"}
+LONG_RUNNING_TOOLS = {"stack", "build_tower"}
+
+_CUBE_ALIASES = {
+    "cube": "cube_1", "cube_1": "cube_1", "red": "cube_1", "red_cube": "cube_1", "red_box": "cube_1", "box": "cube_1",
+    "cube_2": "cube_2", "green": "cube_2", "green_cube": "cube_2", "green_box": "cube_2",
+    "cube_3": "cube_3", "yellow": "cube_3", "yellow_cube": "cube_3", "yellow_box": "cube_3",
+}
+
+
+def _normalise_cube(name):
+    """Map a spoken cube name to its canonical id, or None if it is not a stackable cube."""
+    key = "_".join(str(name).strip().lower().replace("-", " ").split())
+    return _CUBE_ALIASES.get(key)
 
 
 def load_soul(soul_path: Path = SOUL_FILE_PATH) -> str:
@@ -153,7 +168,7 @@ class RobotArmAgent:
             (is_valid: bool, error_message: Optional[str])
         """
         valid_tools = {
-            "move_to", "pick", "place", "gripper",
+            "move_to", "pick", "place", "gripper", "stack", "build_tower",
             "state", "camera", "reset_home", "go_home", "scenario", "collisions"
         }
         if tool_name not in valid_tools:
@@ -190,6 +205,26 @@ class RobotArmAgent:
                     f"Target Z coordinate {z:+.3f}m is outside the reachable envelope "
                     f"[{z_min:.2f}, {z_max:.2f}]m. Action rejected."
                 )
+
+        # Stacking tools: names are normalised here, heights/offsets are computed by RobotAPI
+        elif tool_name == "stack":
+            cube, base = _normalise_cube(arguments.get("cube", "")), _normalise_cube(arguments.get("on", ""))
+            if cube is None or base is None:
+                return False, "stack needs two cubes: 'cube' and 'on' (red_cube, green_cube or yellow_cube)."
+            if cube == base:
+                return False, "Cannot stack a cube on itself."
+            arguments["cube"], arguments["on"] = cube, base
+
+        elif tool_name == "build_tower":
+            order = arguments.get("order")
+            if not isinstance(order, list) or len(order) < 2:
+                return False, "build_tower needs 'order': a list of at least two cubes, bottom first."
+            canon = [_normalise_cube(o) for o in order]
+            if any(c is None for c in canon):
+                return False, "build_tower only accepts cubes (red_cube, green_cube, yellow_cube)."
+            if len(set(canon)) != len(canon):
+                return False, "Each cube can appear only once in 'order'."
+            arguments["order"] = canon
 
         # Gripper tool
         elif tool_name == "gripper":
@@ -257,7 +292,8 @@ class RobotArmAgent:
             if tool_name in ("state", "camera", "collisions"):
                 resp = self.http_session.get(endpoint, timeout=FLASK_TIMEOUT_SECONDS)
             else:
-                resp = self.http_session.post(endpoint, json=arguments, timeout=FLASK_TIMEOUT_SECONDS)
+                timeout_s = FLASK_LONG_TIMEOUT_SECONDS if tool_name in LONG_RUNNING_TOOLS else FLASK_TIMEOUT_SECONDS
+                resp = self.http_session.post(endpoint, json=arguments, timeout=timeout_s)
 
             http_status = getattr(resp, "status_code", None)
             if resp.status_code == 200:
@@ -573,6 +609,8 @@ class RobotArmAgent:
         """Map a tool call to a user-facing status string."""
         labels = {
             "pick": "Picking up the object...",
+            "stack": "Stacking the cube...",
+            "build_tower": "Building the tower...",
             "place": "Placing the object...",
             "move_to": "Moving to position...",
             "gripper": "Adjusting gripper...",

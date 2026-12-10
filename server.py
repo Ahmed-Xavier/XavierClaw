@@ -184,6 +184,35 @@ def place():
         return _err(e)
 
 
+@app.route("/stack", methods=["POST"])
+def stack():
+    """Pick `cube` from the side and set it on top of `on`, verified physically.
+
+    Body: {"cube": "cube_2", "on": "cube_1"}
+    """
+    try:
+        body = request.get_json(force=True, silent=True) or {}
+        cube, on = body.get("cube"), body.get("on")
+        if not cube or not on:
+            return _err("Body must contain 'cube' and 'on'.")
+        return _ok(robot.stack(cube, on))
+    except Exception as e:
+        return _err(e)
+
+
+@app.route("/build_tower", methods=["POST"])
+def build_tower():
+    """Build a tower, bottom first: {"order": ["cube_3", "cube_1", "cube_2"]}."""
+    try:
+        body = request.get_json(force=True, silent=True) or {}
+        order = body.get("order")
+        if not isinstance(order, list) or len(order) < 2:
+            return _err("Body must contain 'order': a list of at least two objects, bottom first.")
+        return _ok(robot.build_tower(order))
+    except Exception as e:
+        return _err(e)
+
+
 @app.route("/gripper", methods=["POST"])
 def gripper():
     """Set gripper openness: 0.0 = fully open, 1.0 = fully closed."""
@@ -451,6 +480,7 @@ if __name__ == "__main__":
     print("[server] Starting Flask REST server on http://0.0.0.0:8765")
     print("[server] Endpoints:")
     print("[server]   POST /move_to  POST /pick  POST /place  POST /gripper")
+    print("[server]   POST /stack  POST /build_tower")
     print("[server]   POST /reset_home  GET /state  GET /state/full")
     print("[server]   GET /camera  GET /collisions  POST /scenario")
     app.run(
