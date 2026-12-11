@@ -1,0 +1,4 @@
+run repair_mcap.py and point at logs to fix the broken mcap recordings, install first if not installed. (i'll keep it included in the repo for future use)
+
+.venv\Scripts\python.exe -m pip install mcap
+.venv\Scripts\python.exe repair_mcap.py logs

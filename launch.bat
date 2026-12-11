@@ -5,7 +5,7 @@ title XavierClaw - MuJoCo and Foxglove
 set "PYTHONUTF8=1"
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "XAVIERCLAW_VIEWER=foxglove"
-set "XAVIERCLAW_LIVE_CAMERAS=1"
+set "XAVIERCLAW_LIVE_CAMERAS=0"
 set "XAVIERCLAW_RECORD=1"
 
 echo.
