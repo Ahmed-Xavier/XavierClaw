@@ -75,6 +75,12 @@ PHYSICAL_ACTION_TOOLS = {"move_to", "pick", "place", "gripper", "reset_home", "g
                          "stack", "build_tower"}
 LONG_RUNNING_TOOLS = {"stack", "build_tower"}
 
+# Context-recovery tuning
+COMPACT_MARKER = "[compacted earlier actions]"
+COMPACT_SOFT_RATIO = 0.60      # compact when estimated prompt > 60% of num_ctx
+MAX_REPEAT_FAILURES = 2        # identical failing physical call allowed this many times
+MAX_BLOCKED_REPEATS = 3        # end the turn after this many blocked repeats
+
 _CUBE_ALIASES = {
     "cube": "cube_1", "cube_1": "cube_1", "red": "cube_1", "red_cube": "cube_1", "red_box": "cube_1", "box": "cube_1",
     "cube_2": "cube_2", "green": "cube_2", "green_cube": "cube_2", "green_box": "cube_2",
@@ -582,6 +588,110 @@ class RobotArmAgent:
             self.histories[chat_id] = [system_msg] + trimmed_messages
 
     # -----------------------------------------------------------------------
+    # Context-window protection
+    # -----------------------------------------------------------------------
+
+    def _estimate_prompt_tokens(self, history: List[Dict[str, Any]]) -> int:
+        """Conservative estimate (~3 chars/token) of history + tool schemas."""
+        chars = len(json.dumps(history, ensure_ascii=False, separators=(",", ":")))
+        chars += len(json.dumps(self.tools or [], ensure_ascii=False, separators=(",", ":")))
+        return (chars + 2) // 3
+
+    @staticmethod
+    def _short_tool_content(raw: str) -> str:
+        """Reduce a tool result JSON to success flag + error code/message."""
+        try:
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                return raw[:200]
+            error = result.get("error")
+            if isinstance(error, dict):
+                error = f"{error.get('code', '')}: {error.get('message', '')}"[:200]
+            return json.dumps(
+                {"action": result.get("action"), "success": result.get("success"), "error": error},
+                ensure_ascii=False, separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            return str(raw)[:200]
+
+    def _compact_active_turn_history(self, history: List[Dict[str, Any]]) -> None:
+        """Keep the prompt inside num_ctx. Edits `history` in place.
+
+        Step 1: shrink bulky messages from PREVIOUS turns (tool JSON, long replies).
+        Step 2: if still too big, fold earlier tool exchanges of the CURRENT turn
+                into one summary message. The latest tool-call batch and the
+                current user message are always kept intact.
+        Earlier summaries are merged verbatim, never re-summarised.
+        """
+        if len(history) <= 2:
+            return
+        soft_limit = max(1024, int(self.ollama_num_ctx * COMPACT_SOFT_RATIO))
+        estimated = self._estimate_prompt_tokens(history)
+        if estimated <= soft_limit:
+            return
+
+        last_user_idx = max(
+            (i for i, m in enumerate(history) if m.get("role") == "user"), default=-1
+        )
+        if last_user_idx <= 0:
+            return
+
+        # Step 1 - previous turns: shrink tool results and long assistant text.
+        for i in range(1, last_user_idx):
+            m = history[i]
+            if m.get("role") == "tool" and len(str(m.get("content", ""))) > 200:
+                m["content"] = self._short_tool_content(str(m["content"]))
+            elif m.get("role") == "assistant" and len(str(m.get("content", ""))) > 400:
+                m["content"] = str(m["content"])[:400] + " ..."
+        estimated = self._estimate_prompt_tokens(history)
+        if estimated <= soft_limit:
+            logger.info("Compacted old turns: now ~%d tokens (soft limit %d).", estimated, soft_limit)
+            return
+
+        # Step 2 - current turn: fold everything before the latest tool-call batch.
+        latest_batch_idx = next(
+            (
+                i for i in range(len(history) - 1, last_user_idx, -1)
+                if history[i].get("role") == "assistant" and history[i].get("tool_calls")
+            ),
+            None,
+        )
+        if latest_batch_idx is None:
+            return
+        older = history[last_user_idx + 1:latest_batch_idx]
+        if not older:
+            return
+
+        notes: List[str] = []
+        for m in older:
+            role = m.get("role")
+            content = str(m.get("content", "")).strip()
+            if role == "assistant" and content.startswith(COMPACT_MARKER):
+                # Carry previous summary lines over untouched.
+                notes.extend(content.splitlines()[1:])
+            elif role == "assistant" and m.get("tool_calls"):
+                for call in m.get("tool_calls", []):
+                    fn = call.get("function", {})
+                    args = json.dumps(fn.get("arguments", {}), ensure_ascii=False, separators=(",", ":"))
+                    notes.append(f"Called {fn.get('name', '?')} {args[:200]}")
+            elif role == "tool":
+                notes.append(f"Result {m.get('name', '?')}: {self._short_tool_content(content)}")
+            elif role == "assistant" and content:
+                notes.append(f"Said: {content[:150]}")
+
+        summary = COMPACT_MARKER + " (use the live `state` tool for current truth)\n"
+        summary += "\n".join(notes[-40:])
+        history[:] = (
+            history[:last_user_idx + 1]
+            + [{"role": "assistant", "content": summary[:4000]}]
+            + history[latest_batch_idx:]
+        )
+        logger.info(
+            "Compacted active turn: ~%d -> ~%d tokens (soft limit %d).",
+            estimated, self._estimate_prompt_tokens(history), soft_limit,
+        )
+
+    # -----------------------------------------------------------------------
     # Phase 11 — /new conversation reset
     # -----------------------------------------------------------------------
 
@@ -676,6 +786,8 @@ class RobotArmAgent:
         physical_tool_calls_count = 0
         observation_calls_count = 0
         empty_retry_used = False
+        failed_action_attempts: Dict[str, int] = {}
+        blocked_repeats = 0
 
         # ---------------------------------------------------------------
         # Phase 8 — bounded loop with two distinct limits:
@@ -683,6 +795,7 @@ class RobotArmAgent:
         #   MAX_TOOL_CALLS_PER_TURN: physical tool calls
         # ---------------------------------------------------------------
         while agent_rounds < MAX_AGENT_ROUNDS:
+            self._compact_active_turn_history(history)
             agent_rounds += 1
             self._current_round = agent_rounds
 
@@ -828,6 +941,46 @@ class RobotArmAgent:
                         })
                         continue
 
+                    # Repeat guard: the same physical call already failed too often
+                    # and nothing in the world changed since. Do not run it again.
+                    action_signature = tool_name + ":" + json.dumps(
+                        arguments, sort_keys=True, ensure_ascii=False, default=str
+                    )
+                    if (
+                        is_physical_action
+                        and failed_action_attempts.get(action_signature, 0) >= MAX_REPEAT_FAILURES
+                    ):
+                        blocked_repeats += 1
+                        tool_result = {
+                            "success": False,
+                            "action": tool_name,
+                            "result": None,
+                            "error": {
+                                "code": "REPEATED_ACTION_BLOCKED",
+                                "message": (
+                                    "This exact action already failed twice and nothing has "
+                                    "changed since. Do not repeat it. Call state, then try a "
+                                    "different approach or tell the user what blocks the task."
+                                ),
+                            },
+                        }
+                        failure_type = failure_type or FAILURE_TOOL_FAILED
+                        history.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": tool_name,
+                            "content": json.dumps(tool_result, ensure_ascii=False),
+                        })
+                        tool_calls_executed.append({
+                            "name": tool_name,
+                            "arguments": arguments,
+                            "valid": False,
+                            "tool_success": False,
+                            "failure_type": FAILURE_TOOL_FAILED,
+                            "response": tool_result,
+                        })
+                        continue
+
                     # Phase 9/10 — Validate arguments BEFORE touching Flask
                     is_valid, err_msg = self.validate_tool_call(tool_name, arguments)
                     if not is_valid:
@@ -889,6 +1042,13 @@ class RobotArmAgent:
 
                         if is_physical_action:
                             physical_tool_calls_count += 1
+                            if tool_success:
+                                # The world changed: earlier failures may no longer apply.
+                                failed_action_attempts.clear()
+                            else:
+                                failed_action_attempts[action_signature] = (
+                                    failed_action_attempts.get(action_signature, 0) + 1
+                                )
                         else:
                             observation_calls_count += 1
 
@@ -914,6 +1074,16 @@ class RobotArmAgent:
                         "name": tool_name,
                         "content": json.dumps(tool_result, ensure_ascii=False),
                     })
+
+                if blocked_repeats >= MAX_BLOCKED_REPEATS:
+                    final_reply = (
+                        "I keep hitting the same obstacle and repeating it will not help. "
+                        "Last errors are in the tool results; the blocker needs a different "
+                        "action (for example, moving the cube that is in the way first)."
+                    )
+                    failure_type = FAILURE_EXECUTION_INCOMPLETE
+                    history.append({"role": "assistant", "content": final_reply})
+                    break
 
                 # Continue the loop so the model can observe and continue / finish
                 continue

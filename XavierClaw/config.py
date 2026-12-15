@@ -27,7 +27,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip()
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
-OLLAMA_NUM_CTX = int(os.getenv("XAVIERCLAW_NUM_CTX", "8192"))
+OLLAMA_NUM_CTX = int(os.getenv("XAVIERCLAW_NUM_CTX", "16384"))
 # Thinking mode for Ollama models that support it (e.g. qwen3.5). Off by default:
 # faster replies and fewer "thinking only, no tool call" empty responses.
 # Set XAVIERCLAW_THINK=true in .env to turn it back on.
