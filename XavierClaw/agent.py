@@ -44,6 +44,8 @@ from config import (
     NVIDIA_TIMEOUT_SECONDS,
     OLLAMA_MODEL,
     OLLAMA_NUM_CTX,
+    OLLAMA_TEMPERATURE,
+    OLLAMA_THINK,
     OLLAMA_TIMEOUT_SECONDS,
     OLLAMA_URL,
     REACHABLE_ENVELOPE,
@@ -131,6 +133,8 @@ class RobotArmAgent:
         self.provider = "nvidia" if ollama_model == NVIDIA_MODEL else "ollama"
         self.model = ollama_model
         self.ollama_num_ctx = OLLAMA_NUM_CTX
+        self.ollama_think = OLLAMA_THINK
+        self.ollama_temperature = OLLAMA_TEMPERATURE
         self.flask_url = flask_url
         self.tools_schema_path = tools_schema_path
         self.soul_path = soul_path
@@ -385,7 +389,11 @@ class RobotArmAgent:
                 "messages": messages,
                 "tools": self.tools,
                 "stream": False,
-                "options": {"num_ctx": self.ollama_num_ctx},
+                "think": self.ollama_think,
+                "options": {
+                    "num_ctx": self.ollama_num_ctx,
+                    "temperature": self.ollama_temperature,
+                },
             }
             url = f"{self.ollama_url}/api/chat"
             headers = {"Content-Type": "application/json"}

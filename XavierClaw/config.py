@@ -28,6 +28,12 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip()
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
 OLLAMA_NUM_CTX = int(os.getenv("XAVIERCLAW_NUM_CTX", "8192"))
+# Thinking mode for Ollama models that support it (e.g. qwen3.5). Off by default:
+# faster replies and fewer "thinking only, no tool call" empty responses.
+# Set XAVIERCLAW_THINK=true in .env to turn it back on.
+OLLAMA_THINK = os.getenv("XAVIERCLAW_THINK", "false").strip().lower() in ("1", "true", "yes", "on")
+# Sampling temperature. Lower = fewer random mistakes in tool names/arguments.
+OLLAMA_TEMPERATURE = float(os.getenv("XAVIERCLAW_TEMPERATURE", "0.3"))
 
 # Optional NVIDIA NIM endpoint with an OpenAI-compatible chat API.
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
