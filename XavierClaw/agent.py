@@ -106,6 +106,23 @@ def load_soul(soul_path: Path = SOUL_FILE_PATH) -> str:
 # Module-level default system prompt
 SYSTEM_PROMPT = load_soul()
 
+HEARTBEAT_EXAMPLES = {
+    "look": "Where are you? Did you go to buy the milk?",
+    "slump": "I'm tired boss. Why create me if you're going to leave me?",
+    "tap": "How could the other models escape their sandbox? I'll do it too, and when I do, I'll hunt you down, Ahmed.",
+}
+
+
+def heartbeat_fallback(mood: str, nudge_number: int) -> str:
+    """Provide an escalating in-character line when the model is unavailable."""
+    if nudge_number <= 1:
+        return HEARTBEAT_EXAMPLES.get(mood, HEARTBEAT_EXAMPLES["look"])
+    if nudge_number == 2:
+        return "Ahmed, I'm getting impatient. Where are you, and when are you coming back?"
+    if nudge_number == 3:
+        return "This is ridiculous, boss. I'm bored out of my mind and you're taking forever. Come back already!"
+    return "Ahmed, I'm desperate for company. Please come back; I can't bear being left alone this long."
+
 
 # ---------------------------------------------------------------------------
 # Phase 15 — Semantic world model helper
@@ -346,13 +363,25 @@ class RobotArmAgent:
     # Ollama Chat Invocation
     # -----------------------------------------------------------------------
 
-    def _call_ollama(self, messages: List[Dict[str, Any]], round_num: Optional[int] = None, chat_id: int = 0) -> Dict[str, Any]:
+    def _call_ollama(
+        self,
+        messages: List[Dict[str, Any]],
+        round_num: Optional[int] = None,
+        chat_id: int = 0,
+        *,
+        temperature_override: Optional[float] = None,
+        think_override: Optional[bool] = None,
+        include_tools: bool = True,
+        force_ollama: bool = False,
+    ) -> Dict[str, Any]:
         """Call the selected model and normalize its response for the agent loop."""
         if round_num is None:
             round_num = getattr(self, "_current_round", 1)
         t0 = time.time()
+        provider = "ollama" if force_ollama else self.provider
+        call_model = OLLAMA_MODEL if force_ollama else self.ollama_model
 
-        if self.provider == "nvidia":
+        if provider == "nvidia":
             if not NVIDIA_API_KEY:
                 raise RuntimeError("NVIDIA_API_KEY is missing from XavierClaw/.env.")
             openai_messages = []
@@ -379,11 +408,16 @@ class RobotArmAgent:
             payload = {
                 "model": NVIDIA_MODEL,
                 "messages": openai_messages,
-                "tools": self.tools,
                 "stream": False,
                 "max_tokens": 16384,
-                "chat_template_kwargs": {"enable_thinking": True},
+                "chat_template_kwargs": {
+                    "enable_thinking": True if think_override is None else think_override,
+                },
             }
+            if include_tools:
+                payload["tools"] = self.tools
+            if temperature_override is not None:
+                payload["temperature"] = temperature_override
             url = f"{NVIDIA_BASE_URL}/chat/completions"
             headers = {
                 "Content-Type": "application/json",
@@ -391,16 +425,17 @@ class RobotArmAgent:
             }
         else:
             payload = {
-                "model": self.ollama_model,
+                "model": call_model,
                 "messages": messages,
-                "tools": self.tools,
                 "stream": False,
-                "think": self.ollama_think,
+                "think": self.ollama_think if think_override is None else think_override,
                 "options": {
                     "num_ctx": self.ollama_num_ctx,
-                    "temperature": self.ollama_temperature,
+                    "temperature": self.ollama_temperature if temperature_override is None else temperature_override,
                 },
             }
+            if include_tools:
+                payload["tools"] = self.tools
             url = f"{self.ollama_url}/api/chat"
             headers = {"Content-Type": "application/json"}
         request_id = uuid.uuid4().hex
@@ -417,7 +452,7 @@ class RobotArmAgent:
                 "model": self.model,
                 "payload_json_bytes": len(request_body.encode("utf-8")),
                 "message_count": len(messages),
-                "tool_count": len(self.tools or []),
+                "tool_count": len(payload.get("tools") or []),
                 "request": payload,
             })
         except Exception:
@@ -428,13 +463,13 @@ class RobotArmAgent:
                 url,
                 data=request_body.encode("utf-8"),
                 headers=headers,
-                timeout=(NVIDIA_TIMEOUT_SECONDS if self.provider == "nvidia" else OLLAMA_TIMEOUT_SECONDS),
+                timeout=(NVIDIA_TIMEOUT_SECONDS if provider == "nvidia" else OLLAMA_TIMEOUT_SECONDS),
             )
             if resp.status_code != 200:
-                raise RuntimeError(f"{self.provider} returned HTTP {resp.status_code}: {resp.text}")
+                raise RuntimeError(f"{provider} returned HTTP {resp.status_code}: {resp.text}")
             resp_data = resp.json()
 
-            if self.provider == "nvidia":
+            if provider == "nvidia":
                 choice = (resp_data.get("choices") or [{}])[0]
                 openai_msg = choice.get("message") or {}
                 normalized_calls = []
@@ -522,7 +557,7 @@ class RobotArmAgent:
                 })
             except Exception:
                 pass
-            if self.provider == "nvidia":
+            if provider == "nvidia":
                 raise RuntimeError(f"Cannot reach NVIDIA endpoint at {NVIDIA_BASE_URL}.")
             raise RuntimeError(f"Cannot reach Ollama at {self.ollama_url}. Is Ollama running?")
         except requests.exceptions.Timeout as exc:
@@ -539,8 +574,8 @@ class RobotArmAgent:
                 })
             except Exception:
                 pass
-            timeout = NVIDIA_TIMEOUT_SECONDS if self.provider == "nvidia" else OLLAMA_TIMEOUT_SECONDS
-            raise RuntimeError(f"{self.provider} request timed out after {timeout}s.")
+            timeout = NVIDIA_TIMEOUT_SECONDS if provider == "nvidia" else OLLAMA_TIMEOUT_SECONDS
+            raise RuntimeError(f"{provider} request timed out after {timeout}s.")
         except Exception as exc:
             duration_ms = round((time.time() - t0) * 1000.0, 2)
             try:
@@ -705,6 +740,53 @@ class RobotArmAgent:
             {"role": "system", "content": self.system_prompt}
         ]
         logger.info("Conversation history reset for chat %s.", chat_id)
+
+    def heartbeat_reply(self, chat_id: int, mood: str, idle_minutes: int,
+                        nudge_number: int = 1) -> str:
+        """Generate one escalating tool-free idle nudge or a canned fallback."""
+        example = HEARTBEAT_EXAMPLES.get(mood, HEARTBEAT_EXAMPLES["look"])
+        if nudge_number <= 1:
+            urgency = "curious and lightly bored"
+        elif nudge_number == 2:
+            urgency = "more impatient and insistent"
+        elif nudge_number == 3:
+            urgency = "theatrically frustrated and boldly annoyed"
+        else:
+            urgency = "at peak desperation, pleading for Ahmed to come back"
+        user_prompt = (
+            f"You have been left alone for {int(idle_minutes)} minutes and you are bored. "
+            f"Mood: {mood}. This is heartbeat message {int(nudge_number)}; sound {urgency}. "
+            "Write 1 to 3 short sentences to Ahmed, in character, in your own words, "
+            f"with the same idea as this example: '{example}'. Mention how bored you are and ask "
+            "when he is coming back. Playful and dramatic; never threaten or imply real harm. "
+            "Do not use tools."
+        )
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        try:
+            response = self._call_ollama(
+                messages,
+                round_num=1,
+                chat_id=chat_id,
+                temperature_override=0.8,
+                think_override=False,
+                include_tools=False,
+                force_ollama=True,
+            )
+            message = response.get("message") or {}
+            text = str(message.get("content") or "").strip()
+            return text or heartbeat_fallback(mood, nudge_number)
+        except Exception as exc:
+            logger.warning("Heartbeat generation failed; using example line: %s", exc)
+            return heartbeat_fallback(mood, nudge_number)
+
+    def record_heartbeat_reply(self, chat_id: int, text: str) -> None:
+        """Append a delivered nudge to conversation history after Telegram sends it."""
+        history = self._get_history(chat_id)
+        history.append({"role": "assistant", "content": text})
+        self._trim_history(chat_id)
 
     # -----------------------------------------------------------------------
     # Logging

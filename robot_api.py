@@ -50,6 +50,86 @@ _MODEL_PATH = os.path.join(
 JAW_OPEN = 1.5
 JAW_CLOSED = 0.0
 
+# Idle breathing motion
+BREATH_PERIOD_S = 8.0
+BREATH_SHOULDER_RAD = 0.04
+BREATH_ELBOW_RAD = 0.06
+BREATH_IDLE_DELAY_S = 2.0
+BREATH_FADE_IN_S = 1.0
+BREATHING_ENABLED = os.environ.get("XAVIERCLAW_BREATHING", "1") != "0"
+MOODS_ENABLED = os.environ.get("XAVIERCLAW_MOODS", "1") != "0"
+
+MOOD_BLEND_S = 1.5
+LOOK_PERIOD_S = 7.0
+LOOK_ROTATION_RAD = 0.35
+LOOK_PAUSE_FRACTION = 0.10
+SLUMP_EASE_S = 3.0
+SLUMP_SHOULDER_RAD = 0.14
+SLUMP_ELBOW_RAD = 0.18
+SLUMP_WRIST_PITCH_RAD = 0.35
+SLUMP_JAW_CLOSE_RAD = JAW_OPEN - JAW_CLOSED
+SLUMP_SHOULDER_SIGN = 1.0
+SLUMP_ELBOW_SIGN = 1.0
+SLUMP_WRIST_PITCH_SIGN = 1.0
+TAP_INTERVAL_S = 0.5
+TAP_DURATION_S = 0.25
+TAP_AMPLITUDE_RAD = 0.15
+TAP_PAUSE_S = 2.0
+TAP_COUNT = 3
+MOODS = ("calm", "look", "slump", "tap")
+
+
+def breathing_offset(t) -> np.ndarray:
+    """Raised-cosine idle breathing offset for the shoulder and elbow."""
+    phase = (2.0 * np.pi * float(t)) / BREATH_PERIOD_S
+    wave = 0.5 * (1.0 - np.cos(phase))
+    return np.array([0.0, BREATH_SHOULDER_RAD * wave,
+                     BREATH_ELBOW_RAD * wave, 0.0, 0.0, 0.0], dtype=np.float64)
+
+
+def mood_offset(mood, t) -> np.ndarray:
+    """Return a pure six-joint mood offset (breathing is added separately).
+
+    The slump closes the gripper on the same eased timeline as the arm droop.
+    """
+    result = np.zeros(6, dtype=np.float64)
+    t = max(0.0, float(t))
+    if mood == "look":
+        phase = (t % LOOK_PERIOD_S) / LOOK_PERIOD_S
+        travel = (1.0 - 2.0 * LOOK_PAUSE_FRACTION) / 2.0
+        if phase < travel:
+            p = phase / travel
+            value = -LOOK_ROTATION_RAD + 2.0 * LOOK_ROTATION_RAD * (0.5 - 0.5 * np.cos(np.pi * p))
+        elif phase < travel + LOOK_PAUSE_FRACTION:
+            value = LOOK_ROTATION_RAD
+        elif phase < 2.0 * travel + LOOK_PAUSE_FRACTION:
+            p = (phase - travel - LOOK_PAUSE_FRACTION) / travel
+            value = LOOK_ROTATION_RAD - 2.0 * LOOK_ROTATION_RAD * (0.5 - 0.5 * np.cos(np.pi * p))
+        elif phase < 2.0 * travel + 2.0 * LOOK_PAUSE_FRACTION:
+            value = -LOOK_ROTATION_RAD
+        else:
+            value = -LOOK_ROTATION_RAD
+        result[0] = value
+    elif mood == "slump":
+        ease = min(1.0, t / SLUMP_EASE_S)
+        ease = 0.5 - 0.5 * np.cos(np.pi * ease)
+        result[1] = SLUMP_SHOULDER_SIGN * SLUMP_SHOULDER_RAD * ease
+        result[2] = SLUMP_ELBOW_SIGN * SLUMP_ELBOW_RAD * ease
+        result[3] = SLUMP_WRIST_PITCH_SIGN * SLUMP_WRIST_PITCH_RAD * ease
+        result[5] = -SLUMP_JAW_CLOSE_RAD * ease
+    elif mood == "tap":
+        cycle = (TAP_COUNT - 1) * TAP_INTERVAL_S + TAP_DURATION_S + TAP_PAUSE_S
+        phase = t % cycle
+        for tap in range(TAP_COUNT):
+            start = tap * TAP_INTERVAL_S
+            if start <= phase < start + TAP_DURATION_S:
+                pulse = (phase - start) / TAP_DURATION_S
+                result[3] = TAP_AMPLITUDE_RAD * (0.5 - 0.5 * np.cos(2.0 * np.pi * pulse))
+                break
+    elif mood != "calm":
+        raise ValueError(f"Unknown mood: {mood}")
+    return result
+
 # Natural home pose for the SO-100 5-DOF arm + gripper
 # Home pose: arm raised clear of the table (EEF ≈ [0, -0.347, 0.202])
 # The old pose [0, -1.38, 1.79, 1.34, 0, OPEN] placed the gripper directly on
@@ -158,6 +238,13 @@ class RobotAPI:
         self._viewer = None
         self._running = True
         self._busy_moving = False
+        self._motion_lock = threading.Lock()
+        self._breath_offset = np.zeros(6, dtype=np.float64)
+        self._idle_since = time.monotonic()
+        self._mood = "calm"
+        self._mood_from_offset = np.zeros(6, dtype=np.float64)
+        self._mood_changed_at = self._idle_since
+        self._mood_phase_started = self._idle_since
 
         # Offscreen camera renderer
         self._camera_width = camera_width
@@ -202,12 +289,70 @@ class RobotAPI:
         allowing real-time mouse dragging (Ctrl + Right-Click) and physics interactions."""
         dt = self.model.opt.timestep
         while self._running:
-            if not self._busy_moving and self._viewer_alive():
-                mujoco.mj_step(self.model, self.data)
-                self._sync()
-                time.sleep(dt)
-            else:
-                time.sleep(0.01)
+            with self._motion_lock:
+                if not self._busy_moving and self._viewer_alive():
+                    now = time.monotonic()
+                    if self._holding:
+                        self._breath_remove()
+                        self._idle_since = now
+                    else:
+                        idle_elapsed = now - self._idle_since
+                        if not BREATHING_ENABLED or idle_elapsed < BREATH_IDLE_DELAY_S:
+                            new_offset = np.zeros(6, dtype=np.float64)
+                        else:
+                            fade = min(1.0, (idle_elapsed - BREATH_IDLE_DELAY_S) / BREATH_FADE_IN_S)
+                            new_offset = breathing_offset(idle_elapsed - BREATH_IDLE_DELAY_S) * fade
+                        mood = self._blended_mood_offset(now)
+                        if not MOODS_ENABLED:
+                            mood.fill(0.0)
+                        combined = new_offset + mood
+                        self.data.ctrl[:] += combined - self._breath_offset
+                        self._breath_offset = combined
+                    mujoco.mj_step(self.model, self.data)
+                    self._sync()
+                    time.sleep(dt)
+                else:
+                    if self._busy_moving or not self._viewer_alive():
+                        self._idle_since = time.monotonic()
+                    time.sleep(0.01)
+
+    def _breath_remove(self):
+        """Remove breathing and mood offsets from targets without replacing them."""
+        if np.any(self._breath_offset):
+            self.data.ctrl[:] -= self._breath_offset
+            self._breath_offset.fill(0.0)
+
+    def _blended_mood_offset(self, now):
+        if not MOODS_ENABLED:
+            return np.zeros(6, dtype=np.float64)
+        t = max(0.0, now - self._mood_phase_started)
+        target = mood_offset(self._mood, t)
+        blend = min(1.0, max(0.0, (now - self._mood_changed_at) / MOOD_BLEND_S))
+        blend = 0.5 - 0.5 * np.cos(np.pi * blend)
+        return self._mood_from_offset * (1.0 - blend) + target * blend
+
+    def set_mood(self, mood):
+        """Set the idle mood, blending smoothly from its current offset."""
+        if mood not in MOODS:
+            raise ValueError(f"Mood must be one of: {', '.join(MOODS)}")
+        with self._motion_lock:
+            now = time.monotonic()
+            self._mood_from_offset = self._blended_mood_offset(now)
+            self._mood = mood
+            self._mood_changed_at = now
+            self._mood_phase_started = now
+        return mood
+
+    def get_mood(self):
+        with self._motion_lock:
+            return self._mood
+
+    def _set_busy_and_remove_breath(self):
+        """Atomically stop idle updates and restore unmodified actuator targets."""
+        with self._motion_lock:
+            self._busy_moving = True
+            self._breath_remove()
+            self._idle_since = time.monotonic()
 
     def _wait_physics(self, n_steps):
         """Let physics run for n_steps with the arm held still.
@@ -216,7 +361,7 @@ class RobotAPI:
         MjData at the same time (two threads stepping at once crashes MuJoCo or doubles
         the simulation speed).  Always use this instead of a bare mj_step loop.
         """
-        self._busy_moving = True
+        self._set_busy_and_remove_breath()
         try:
             dt = self.model.opt.timestep
             for k in range(int(n_steps)):
@@ -225,7 +370,9 @@ class RobotAPI:
                     self._sync()
                     time.sleep(dt * 1.2)
         finally:
-            self._busy_moving = False
+            with self._motion_lock:
+                self._busy_moving = False
+                self._idle_since = time.monotonic()
 
     def _solve_ik(self, target_pos, q_seed=None, max_iter=80, level=True):
         """Solve 5-DOF IK for the SO-100 arm to position the grasp site at target_pos.
@@ -297,7 +444,7 @@ class RobotAPI:
     def _step_to_ctrl(self, target_ctrl, steps=100, settle_steps=80):
         """Smoothly interpolate actuator targets over `steps` simulation steps,
         then settle for `settle_steps` to allow physical actuators to reach target."""
-        self._busy_moving = True
+        self._set_busy_and_remove_breath()
         try:
             start_ctrl = self.data.ctrl.copy()
             dt = self.model.opt.timestep
@@ -317,7 +464,9 @@ class RobotAPI:
                     self._sync()
                     time.sleep(dt * 1.2)
         finally:
-            self._busy_moving = False
+            with self._motion_lock:
+                self._busy_moving = False
+                self._idle_since = time.monotonic()
 
     # ------------------------------------------------------------------ #
     # Phase 1 — Structured result contract
@@ -815,7 +964,7 @@ class RobotAPI:
 
         # 4. Settle
         print("[robot_api] Settling...")
-        self._busy_moving = True
+        self._set_busy_and_remove_breath()
         try:
             settle_steps = 120
             dt = self.model.opt.timestep
@@ -825,7 +974,9 @@ class RobotAPI:
                     self._sync()
                     time.sleep(dt * 1.5)
         finally:
-            self._busy_moving = False
+            with self._motion_lock:
+                self._busy_moving = False
+                self._idle_since = time.monotonic()
 
         # 5. Close gripper
         print("[robot_api] Closing gripper...")
@@ -833,7 +984,7 @@ class RobotAPI:
 
         # 6. Grip dwell — 0.5 s before lifting
         print("[robot_api] Holding grip (0.5 s)...")
-        self._busy_moving = True
+        self._set_busy_and_remove_breath()
         try:
             dwell_steps = int(0.5 / self.model.opt.timestep)
             dt = self.model.opt.timestep
@@ -843,7 +994,9 @@ class RobotAPI:
                     self._sync()
                     time.sleep(dt)
         finally:
-            self._busy_moving = False
+            with self._motion_lock:
+                self._busy_moving = False
+                self._idle_since = time.monotonic()
 
         # 7. Lift straight up
         print("[robot_api] Lifting...")

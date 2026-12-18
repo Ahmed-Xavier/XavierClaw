@@ -257,6 +257,22 @@ def state():
         return _err(e)
 
 
+@app.route("/mood", methods=["GET", "POST"])
+def mood():
+    """Read or set Army's robot-side idle mood."""
+    if request.method == "GET":
+        return _ok({"mood": robot.get_mood()})
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict):
+        return _err("Request body must be a JSON object with a mood.")
+    selected = body.get("mood")
+    try:
+        robot.set_mood(selected)
+    except (TypeError, ValueError) as exc:
+        return _err(exc)
+    return _ok({"mood": robot.get_mood()})
+
+
 @app.route("/state/full", methods=["GET"])
 def state_full():
     """Return full MuJoCo simulation telemetry for debugging."""

@@ -80,6 +80,7 @@ from config import (                   # noqa: E402
     OLLAMA_URL,
     TELEGRAM_BOT_TOKEN,
 )
+from heartbeat import Heartbeat       # noqa: E402
 
 _LOG_DIR = _ROOT / "logs"
 _SERVER_LOG = _LOG_DIR / "server.log"
@@ -241,8 +242,15 @@ class ServiceManager:
         self._active_count = 0
         self._active_lock = threading.Lock()
 
+        self._heartbeat = Heartbeat(
+            bus,
+            FLASK_URL,
+            bot_provider=lambda: self._bot_runner,
+        )
+
         # Subscribe to agent lifecycle events for busy tracking
         bus.subscribe(self._on_lifecycle_event)
+        bus.subscribe(self._heartbeat.on_event)
 
     # ------------------------------------------------------------------
     # Properties
@@ -473,6 +481,7 @@ class ServiceManager:
             TELEGRAM_BOT_TOKEN,
             self._agent,
             event_bus=self._bus,
+            heartbeat=self._heartbeat,
         )
         self._bot_thread = threading.Thread(
             target=self._bot_runner.start,
@@ -545,6 +554,7 @@ class ServiceManager:
                     TELEGRAM_BOT_TOKEN,
                     self._agent,
                     event_bus=self._bus,
+                    heartbeat=self._heartbeat,
                 )
                 self._bot_thread = threading.Thread(
                     target=self._bot_runner.start,
@@ -580,6 +590,7 @@ class ServiceManager:
 
     def stop_all(self) -> None:
         """Gracefully stop Telegram runner, then Flask subprocess."""
+        self._heartbeat.stop()
         if self._bot_runner is not None:
             self._bot_runner.stop()
         if self._bot_thread is not None:
@@ -785,6 +796,8 @@ _COMMANDS: Dict[str, Tuple[str, str]] = {
     "/help":    ("Show this help",                         "_cmd_help"),
     "/status":   ("Show agent / robot / service status",    "_cmd_status"),
     "/telegram": ("Show Telegram connectivity & status",     "_cmd_telegram"),
+    "/quiet":    ("Mute heartbeat Telegram messages",         "_cmd_quiet"),
+    "/unquiet":  ("Unmute heartbeat Telegram messages",       "_cmd_unquiet"),
     "/logs":     ("Live log viewer  (q to exit)",           "_cmd_logs"),
     "/convo":    ("Live conversation monitor  (q to exit)", "_cmd_convo"),
     "/model":    ("Show or change the active model",        "_cmd_model"),
@@ -834,6 +847,7 @@ class TerminalConsole:
     # ------------------------------------------------------------------
 
     def _dispatch(self, line: str) -> None:
+        self._bus.emit("terminal_in", "terminal", {"text": line})
         parts = line.split(None, 1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else None
@@ -855,12 +869,12 @@ class TerminalConsole:
     # ------------------------------------------------------------------
 
     def _send_to_agent(self, text: str) -> None:
+        self._bus.emit("terminal_in", "terminal", {"text": text})
         agent = self._service.agent
         if agent is None:
             print("  [error] Agent not running. Try /restart.")
             return
 
-        self._bus.emit("terminal_in", "terminal", {"text": text})
         self._bus.emit("agent_start", "terminal", {"text": text})
 
         def _status_cb(event: str, tool_name: str, data: Any) -> None:
@@ -1046,6 +1060,14 @@ class TerminalConsole:
 
     def _cmd_convo(self) -> None:
         ConvoMonitor(self._bus).run()
+
+    def _cmd_quiet(self) -> None:
+        self._service._heartbeat.set_muted(True)
+        print("  Heartbeat messages muted.")
+
+    def _cmd_unquiet(self) -> None:
+        self._service._heartbeat.set_muted(False)
+        print("  Heartbeat messages unmuted.")
 
     def _cmd_model(self, arg: Optional[str]) -> None:
         sm = self._service

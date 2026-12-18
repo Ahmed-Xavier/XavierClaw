@@ -1,5 +1,6 @@
 """Camera-only observation pipeline for the robot."""
 
+import time
 import numpy as np
 
 LOOK_POSE_TOL_RAD = 0.03
@@ -48,11 +49,21 @@ def observe(robot, cam, perception, look_qpos):
         source = "look_pose"
 
     previous_busy = getattr(robot, "_busy_moving", False)
-    robot._busy_moving = True
+    if hasattr(robot, "_set_busy_and_remove_breath"):
+        robot._set_busy_and_remove_breath()
+    else:
+        robot._busy_moving = True
     try:
         rgb, depth, K = cam.grab()
     finally:
-        robot._busy_moving = previous_busy
+        lock = getattr(robot, "_motion_lock", None)
+        if lock is None:
+            robot._busy_moving = previous_busy
+        else:
+            with lock:
+                robot._busy_moving = previous_busy
+                if not previous_busy:
+                    robot._idle_since = time.monotonic()
 
     try:
         T, residuals_mm = perception.calibrate(rgb, depth, K)

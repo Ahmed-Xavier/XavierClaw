@@ -15,6 +15,7 @@ Features:
 """
 
 import argparse
+import json
 import logging
 import os
 import queue
@@ -23,6 +24,7 @@ import ssl
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
@@ -35,6 +37,19 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("TelegramArmBot")
+
+_OWNER_CHAT_FILE = Path(__file__).resolve().parents[1] / "data" / "owner_chat.json"
+
+
+def _save_owner_chat_id(chat_id: int) -> None:
+    """Persist the most recently active Telegram chat for heartbeat delivery."""
+    try:
+        _OWNER_CHAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _OWNER_CHAT_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"chat_id": int(chat_id)}), encoding="utf-8")
+        tmp.replace(_OWNER_CHAT_FILE)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Could not save Telegram owner chat ID: %s", exc)
 
 
 # Telegram POST requests do not all have the same retry safety.  A failed
@@ -689,10 +704,12 @@ def _handle_button(callback_data: str, flask_session: requests.Session) -> str:
 class TelegramBotRunner:
     """Manages Telegram polling and per-chat serial work queues."""
 
-    def __init__(self, token: str, agent: RobotArmAgent, event_bus: Optional[Any] = None):
+    def __init__(self, token: str, agent: RobotArmAgent, event_bus: Optional[Any] = None,
+                 heartbeat: Optional[Any] = None):
         self.client = TelegramClient(token)
         self.agent = agent
         self.event_bus = event_bus
+        self.heartbeat = heartbeat
         self.running = False
         self.polling_online = False
         self.connection_state = ConnectionState.STOPPED
@@ -823,6 +840,15 @@ class TelegramBotRunner:
 
             task_type = task.get("type")
 
+            if task_type == "heartbeat":
+                try:
+                    self._handle_heartbeat_task(chat_id, task)
+                except Exception:
+                    logger.exception("Heartbeat worker task failed for chat %s", chat_id)
+                finally:
+                    q.task_done()
+                continue
+
             # ---------------------------------------------------------------
             # Phase 11 — /new: handled entirely outside the LLM
             # ---------------------------------------------------------------
@@ -856,11 +882,19 @@ class TelegramBotRunner:
                 user_text = task.get("text", "")
                 logger.info("Processing message for chat %s: '%s'", chat_id, user_text)
 
+                command = user_text.strip().split(None, 1)[0].split("@", 1)[0].lower() if user_text.strip() else ""
+                if command in ("/quiet", "/unquiet"):
+                    muted = command == "/quiet"
+                    if self.heartbeat is not None:
+                        self.heartbeat.set_muted(muted)
+                    self.client.send_message(
+                        chat_id,
+                        "Heartbeat messages muted." if muted else "Heartbeat messages unmuted.",
+                    )
+                    q.task_done()
+                    continue
+
                 if self.event_bus:
-                    self.event_bus.emit("telegram_in", "telegram", {
-                        "text": user_text,
-                        "chat_id": chat_id,
-                    })
                     self.event_bus.emit("agent_start", "telegram", {
                         "text": user_text,
                         "chat_id": chat_id,
@@ -942,6 +976,36 @@ class TelegramBotRunner:
                             "chat_id": chat_id,
                         })
                     q.task_done()
+
+    def _handle_heartbeat_task(self, chat_id: int, task: Dict[str, Any]) -> None:
+        heartbeat = self.heartbeat
+        generation = task.get("generation")
+        if heartbeat is None or not heartbeat.is_generation_current(generation):
+            return
+        delivered = False
+        try:
+            if not self.running or not self.polling_online:
+                return
+
+            mood = task.get("mood", "look")
+            idle_minutes = int(task.get("idle_minutes", 10))
+            nudge_number = int(task.get("nudge_number", 1))
+            reply = self.agent.heartbeat_reply(chat_id, mood, idle_minutes, nudge_number)
+            # Drop stale work if input arrived while Ollama was replying.
+            if not heartbeat.is_generation_current(generation):
+                return
+            if not self.running or not self.polling_online:
+                return
+
+            message_id = self.client.send_message(chat_id, reply)
+            if message_id is None:
+                return
+            heartbeat.message_sent(chat_id, mood, idle_minutes, nudge_number, generation, reply)
+            delivered = True
+            self.agent.record_heartbeat_reply(chat_id, reply)
+        finally:
+            if not delivered:
+                heartbeat.message_skipped(generation)
 
     def start(self):
         """Start long-polling loop."""
@@ -1028,6 +1092,13 @@ class TelegramBotRunner:
                         cq_id = cq["id"]
                         cq_data = cq.get("data", "")
                         cq_chat_id = cq["message"]["chat"]["id"]
+                        _save_owner_chat_id(cq_chat_id)
+                        if self.event_bus:
+                            self.event_bus.emit("telegram_in", "telegram", {
+                                "text": cq_data,
+                                "chat_id": cq_chat_id,
+                                "input_type": "button",
+                            })
                         q = self._get_or_create_worker(cq_chat_id)
                         q.put({
                             "type": "button",
@@ -1037,11 +1108,19 @@ class TelegramBotRunner:
                         continue
 
                     msg = update.get("message")
-                    if not msg or "text" not in msg:
+                    if not msg:
                         continue
 
                     chat_id = msg["chat"]["id"]
-                    user_text = msg["text"].strip()
+                    _save_owner_chat_id(chat_id)
+                    user_text = str(msg.get("text", msg.get("caption", ""))).strip()
+                    if self.event_bus:
+                        self.event_bus.emit("telegram_in", "telegram", {
+                            "text": user_text or "[non-text Telegram message]",
+                            "chat_id": chat_id,
+                        })
+                    if "text" not in msg:
+                        continue
 
                     # Phase 11 — intercept /new before it reaches the agent
                     if user_text.lower() in ("/new", "/new@" + username.lower()):

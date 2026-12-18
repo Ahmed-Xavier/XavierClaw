@@ -4,5 +4,6 @@ __pycache__/
 XavierClaw/.env
 XavierClaw/turns.jsonl
 data/*.jsonl
+data/owner_chat.json
 logs/*
 !logs/.gitkeep
