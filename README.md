@@ -190,7 +190,7 @@ Run only one `server.py` instance at a time. It owns one global MuJoCo viewer an
 
 The top-camera perception pipeline combines RGB and depth images to estimate object positions. AprilTags calibrate the camera to the workspace grid and give the camera-to-robot transform. Object X/Y coordinates are found in that calibrated grid; Z is measured from the depth image and transformed into robot coordinates. The `/perceive` endpoint publishes detections and perception data for Foxglove.
 
-The deterministic `pick` routine uses this depth camera for the target position: it moves to the look pose, calibrates with the AprilTags, and reads the object's centre from the RGB + depth images. `stack` and `build_tower` use the camera too: one camera observation gives the tower base cube and the other objects, and `pick` gives the cube to lift. The grasp check (lift height) and the tower check (centring and height error) still read the MuJoCo scene state. Set `XAVIERCLAW_PICK_SOURCE=mujoco` to use the old simulation-state coordinates instead.
+The deterministic `pick` routine uses this depth camera for the target position: it folds the arm into a compact Z shape above its base with the jaws pointing down (the look pose, in `tools/look_pose.json`), out of the camera view, calibrates with the AprilTags, and reads the object's centre from the RGB + depth images. `stack` and `build_tower` use the camera too: one camera observation gives the tower base cube and the other objects, and `pick` gives the cube to lift. The grasp check (lift height) and the tower check (centring and height error) still read the MuJoCo scene state. Set `XAVIERCLAW_PICK_SOURCE=mujoco` to use the old simulation-state coordinates instead.
 
 ## MCP server (experimental)
 

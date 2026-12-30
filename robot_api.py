@@ -931,9 +931,10 @@ class RobotAPI:
     def _observe_scene_by_camera(self):
         """One top RGB-D camera observation of every visible object.
 
-        Moves to the look pose, grabs RGB + depth, calibrates with the AprilTags
-        and detects objects by colour.  Object positions are NOT read from the
-        MuJoCo physics state here.
+        Folds the arm into the look pose (a compact Z shape above its base with
+        the jaws pointing down, clear of the table and the camera view), grabs
+        RGB + depth, calibrates with the AprilTags and detects objects by colour.
+        Object positions are NOT read from the MuJoCo physics state here.
 
         Returns (dict canon -> xyz ndarray | None, error_code | None, error_message | None).
         """
@@ -945,8 +946,8 @@ class RobotAPI:
             obs = {"success": False, "error": {
                 "code": "PERCEPTION_FAILED", "message": f"Top-camera perception failed: {exc}"}}
         finally:
-            # The look pose is far from the workspace: return home so the arm's
-            # local IK solver starts the grasp from its normal configuration.
+            # The look pose is a folded Z above the base: return home so the
+            # arm's local IK solver starts the grasp from its normal configuration.
             try:
                 self.reset_home(steps=120)
             except Exception:

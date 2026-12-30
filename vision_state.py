@@ -7,7 +7,7 @@ LOOK_POSE_TOL_RAD = 0.03
 
 
 def observe(robot, cam, perception, look_qpos):
-    """Move to the look pose (unless holding) and return camera-detected objects."""
+    """Move to the folded Z look pose (jaws down, unless holding) and return camera-detected objects."""
     look_qpos = np.asarray(look_qpos, dtype=np.float64).reshape(-1)
     if look_qpos.size < 5:
         return {
@@ -21,17 +21,24 @@ def observe(robot, cam, perception, look_qpos):
     if getattr(robot, "_holding", False):
         source = "held_pose"
     else:
+        # Use all given joints, including the jaw, so the look pose can fold the
+        # gripper closed (jaws point down, clear of the camera view).
+        n_joints = min(look_qpos.size, 6)
         target_ctrl = robot.data.ctrl.copy()
-        target_ctrl[:5] = look_qpos[:5]
+        target_ctrl[:n_joints] = look_qpos[:n_joints]
         robot._step_to_ctrl(target_ctrl, steps=80)
 
-        delta = np.abs(np.asarray(robot.data.qpos[:5], dtype=np.float64) - look_qpos[:5])
+        delta = np.abs(
+            np.asarray(robot.data.qpos[:n_joints], dtype=np.float64)
+            - look_qpos[:n_joints]
+        )
         for _ in range(6):
             if float(np.max(delta)) < LOOK_POSE_TOL_RAD:
                 break
             robot._step_to_ctrl(target_ctrl, steps=10)
             delta = np.abs(
-                np.asarray(robot.data.qpos[:5], dtype=np.float64) - look_qpos[:5]
+                np.asarray(robot.data.qpos[:n_joints], dtype=np.float64)
+                - look_qpos[:n_joints]
             )
 
         if float(np.max(delta)) >= LOOK_POSE_TOL_RAD:
