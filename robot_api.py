@@ -30,6 +30,7 @@ RobotAPI is the final physical safety authority.  Safety checks cannot be
 bypassed by calling Flask directly — they live here, not only in the agent.
 """
 
+import json
 import os
 import sys
 import time
@@ -138,6 +139,14 @@ HOME_QPOS = np.array([0.0, -1.8, 1.5, 0.8, 0.0, JAW_OPEN], dtype=np.float64)
 
 JOINT_NAMES = ["Rotation (Base)", "Pitch (Shoulder)", "Elbow", "Wrist Pitch", "Wrist Roll", "Jaw (Gripper)"]
 
+# Canonical RobotAPI object name -> colour name used by perception.py
+VISION_OBJECT_NAMES = {
+    "cube_1": "red_cube",
+    "cube_2": "green_cube",
+    "cube_3": "yellow_cube",
+    "sphere": "blue_sphere",
+}
+
 # Coarse reachable envelope (meters) — first-pass safety filter before IK.
 # These bounds are intentionally conservative; IK verification is the real gate.
 REACHABLE_ENVELOPE = {
@@ -226,6 +235,14 @@ class RobotAPI:
 
         self._holding = False
         self._held_object = None
+
+        # Pick target source: "camera" (top-camera depth perception, default) or
+        # "mujoco" (simulation ground truth). Set XAVIERCLAW_PICK_SOURCE=mujoco to opt out.
+        self.pick_source = os.environ.get("XAVIERCLAW_PICK_SOURCE", "camera").strip().lower()
+        self._vision_cam = None
+        self._vision_perception = None
+        self._vision_look_qpos = None
+
         if viewer is None:
             self._viewer_mode = "mujoco" if render else "none"
         else:
@@ -894,12 +911,93 @@ class RobotAPI:
             "held_object": self._held_object if self._holding else None,
         })
 
+    # ------------------------------------------------------------------ #
+    # Top-camera depth perception (pick target localisation)
+    # ------------------------------------------------------------------ #
+
+    def _init_vision(self):
+        """Create the top-camera RGB-D perception pipeline on first use."""
+        if self._vision_perception is not None:
+            return
+        from perception import TopCameraPerception
+        from sim_camera import SimTopCamera
+
+        tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+        with open(os.path.join(tools_dir, "look_pose.json"), "r", encoding="utf-8") as fh:
+            self._vision_look_qpos = json.load(fh)["qpos"]
+        self._vision_cam = SimTopCamera(self.model, self.data, depth_noise_sigma=0.0)
+        self._vision_perception = TopCameraPerception()
+
+    def _observe_scene_by_camera(self):
+        """One top RGB-D camera observation of every visible object.
+
+        Moves to the look pose, grabs RGB + depth, calibrates with the AprilTags
+        and detects objects by colour.  Object positions are NOT read from the
+        MuJoCo physics state here.
+
+        Returns (dict canon -> xyz ndarray | None, error_code | None, error_message | None).
+        """
+        try:
+            self._init_vision()
+            from vision_state import observe
+            obs = observe(self, self._vision_cam, self._vision_perception, self._vision_look_qpos)
+        except Exception as exc:
+            obs = {"success": False, "error": {
+                "code": "PERCEPTION_FAILED", "message": f"Top-camera perception failed: {exc}"}}
+        finally:
+            # The look pose is far from the workspace: return home so the arm's
+            # local IK solver starts the grasp from its normal configuration.
+            try:
+                self.reset_home(steps=120)
+            except Exception:
+                pass
+        if not obs.get("success"):
+            err = obs.get("error") or {}
+            return None, err.get("code", "PERCEPTION_FAILED"), err.get(
+                "message", "Top-camera perception failed."
+            )
+        positions = {}
+        objects = obs.get("objects") or {}
+        for canon, vision_name in VISION_OBJECT_NAMES.items():
+            info = objects.get(vision_name) or {}
+            xyz = info.get("xyz")
+            if info.get("visible") and xyz is not None:
+                positions[canon] = np.asarray(xyz, dtype=np.float64)
+        return positions, None, None
+
+    def _locate_object_by_camera(self, canon):
+        """Find an object's centre in robot coordinates from the top RGB-D camera.
+
+        Returns (xyz ndarray | None, error_code | None, error_message | None).
+        """
+        vision_name = VISION_OBJECT_NAMES.get(canon)
+        if vision_name is None:
+            return None, "OBJECT_NOT_FOUND", f"No camera perception class for '{canon}'."
+        positions, code, msg = self._observe_scene_by_camera()
+        if positions is None:
+            return None, code, msg
+        xyz = positions.get(canon)
+        if xyz is None:
+            return None, "OBJECT_NOT_FOUND", f"Top camera cannot see '{vision_name}'."
+        return xyz, None, None
+
+    def _scene_pos(self, canon, positions=None):
+        """Position of an object: from the camera scene if given, else simulation state."""
+        if positions is not None and canon in positions:
+            return np.asarray(positions[canon], dtype=np.float64)
+        return self.data.xpos[self._registered_objects[canon]["body_id"]].copy()
+
     def pick(self, target="cube", approach_dist=0.06, hover_height=0.08, steps=80):
         """Pick up an object (cube or sphere) with a horizontal side approach.
 
-        HIGH-LEVEL DETERMINISTIC SKILL.  Qwen calls pick(); all motion
+        HIGH-LEVEL DETERMINISTIC SKILL.  The LLM calls pick(); all motion
         sequencing (open → approach → slide-in → settle → close → lift)
         happens deterministically here.
+
+        Target coordinates come from the top depth camera: the arm moves to the
+        look pose, the AprilTags calibrate the camera, and the object is detected
+        by colour + depth.  Set XAVIERCLAW_PICK_SOURCE=mujoco to use the old
+        simulation-state coordinates instead.
 
         Preconditions:
           - Not already holding an object.
@@ -930,8 +1028,15 @@ class RobotAPI:
         if not ok:
             return self._make_result("pick", error_code=pf_code, error_message=pf_msg)
 
-        obj_pos = self.data.xpos[obj_body_id].copy()
-        x, y, z = obj_pos[0], obj_pos[1], obj_pos[2]
+        if self.pick_source == "mujoco":
+            target_source = "mujoco"
+            obj_pos = self.data.xpos[obj_body_id].copy()
+        else:
+            target_source = "camera"
+            obj_pos, v_code, v_msg = self._locate_object_by_camera(obj_name)
+            if obj_pos is None:
+                return self._make_result("pick", error_code=v_code, error_message=v_msg)
+        x, y, z = float(obj_pos[0]), float(obj_pos[1]), float(obj_pos[2])
 
         # Direction vector from arm base (origin) toward the object, XY only
         vec = np.array([x, y, 0.0])
@@ -945,7 +1050,9 @@ class RobotAPI:
         sx = x - approach_dir[0] * approach_dist
         sy = y - approach_dir[1] * approach_dist
 
-        print(f"[robot_api] Picking {obj_name} at ({x:+.3f}, {y:+.3f}, {z:+.3f})")
+        print(f"[robot_api] Picking {obj_name} at ({x:+.3f}, {y:+.3f}, {z:+.3f}) "
+              f"[target from {target_source}]")
+        target_xyz = [round(x, 4), round(y, 4), round(z, 4)]
         print(f"[robot_api] Side-approach standoff: ({sx:+.3f}, {sy:+.3f}, {z:+.3f})")
 
         # Record object Z before lifting (for grasp heuristic)
@@ -1035,6 +1142,8 @@ class RobotAPI:
                 result={
                     "holding": False,
                     "object": obj_name,
+                    "target_source": target_source,
+                    "target_xyz": target_xyz,
                     "grasp_verification": grasp_verification,
                 },
                 error_code="EXECUTION_FAILED",
@@ -1047,6 +1156,8 @@ class RobotAPI:
         return self._make_result("pick", result={
             "holding": True,
             "object": obj_name,
+            "target_source": target_source,
+            "target_xyz": target_xyz,
             "grasp_verification": grasp_verification,
         })
 
@@ -1132,34 +1243,41 @@ class RobotAPI:
         yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
         return float(((yaw + 45.0) % 90.0) - 45.0)
 
-    def _object_on_top_of(self, name):
-        """Name of an object resting on top of `name`, or None."""
+    def _object_on_top_of(self, name, positions=None):
+        """Name of an object resting on top of `name`, or None.
+
+        `positions` (camera scene) is used when given; otherwise simulation state.
+        """
         canon, bid = self._resolve_object_target(name)
         h = self._object_dims(canon)["half"][2]
-        base = self.data.xpos[bid]
+        base = self._scene_pos(canon, positions)
         for other, info in self._registered_objects.items():
             if other == canon:
                 continue
-            p = self.data.xpos[info["body_id"]]
+            if positions is not None and other not in positions:
+                continue
+            p = self._scene_pos(other, positions)
             ho = self._object_dims(other)["half"][2]
             if np.linalg.norm(p[:2] - base[:2]) < STACK_XY_TOL_M * 2.5 and (p[2] - base[2]) > (h + 0.5 * ho):
                 return other
         return None
 
-    def _objects_below(self, name):
+    def _objects_below(self, name, positions=None):
         """Names of the objects forming the tower under `name` (same x,y, lower z)."""
         canon, bid = self._resolve_object_target(name)
-        base = self.data.xpos[bid]
+        base = self._scene_pos(canon, positions)
         below = set()
         for other, info in self._registered_objects.items():
             if other == canon:
                 continue
-            p = self.data.xpos[info["body_id"]]
+            if positions is not None and other not in positions:
+                continue
+            p = self._scene_pos(other, positions)
             if np.linalg.norm(p[:2] - base[:2]) < STACK_XY_TOL_M * 2.5 and p[2] < base[2] - 0.01:
                 below.add(other)
         return below
 
-    def _corridor_blockers(self, center_xy, ignore, approach_dist=0.06):
+    def _corridor_blockers(self, center_xy, ignore, approach_dist=0.06, positions=None):
         """Objects standing in the side-approach corridor of a grasp or a placement.
 
         The corridor is the strip between the arm base and `center_xy`, as wide as the
@@ -1173,7 +1291,9 @@ class RobotAPI:
         for other, info in self._registered_objects.items():
             if other in ignore:
                 continue
-            p = self.data.xpos[info["body_id"]]
+            if positions is not None and other not in positions:
+                continue
+            p = self._scene_pos(other, positions)
             v = p[:2] - center_xy
             along = float(v @ direction)
             lateral = abs(float(v @ perp))
@@ -1287,19 +1407,34 @@ class RobotAPI:
         if c_dims["shape"] != "box" or b_dims["shape"] != "box":
             return self._make_result("stack", error_code="STACK_UNSUPPORTED",
                                      error_message="Only boxes can be stacked (a sphere would roll off).")
-        occupant = self._object_on_top_of(b_name)
+        # Object positions come from the top depth camera (same source as pick).
+        # Set XAVIERCLAW_PICK_SOURCE=mujoco to read them from MuJoCo state instead.
+        use_camera = self.pick_source != "mujoco"
+        target_source = "camera" if use_camera else "mujoco"
+        scene = None
+        if use_camera:
+            scene, v_code, v_msg = self._observe_scene_by_camera()
+            if scene is None:
+                return self._make_result("stack", error_code=v_code, error_message=v_msg)
+            missing = [n for n in (c_name, b_name) if n not in scene]
+            if missing:
+                return self._make_result(
+                    "stack", error_code="OBJECT_NOT_FOUND",
+                    error_message=f"Top camera cannot see '{VISION_OBJECT_NAMES.get(missing[0], missing[0])}'.")
+
+        occupant = self._object_on_top_of(b_name, positions=scene)
         if occupant:
             return self._make_result("stack", error_code="TARGET_OCCUPIED",
                                      error_message=f"{occupant} is already on top of {b_name}.")
 
         # ---- the goal is checked before anything moves -----------------------------
-        origin = self.data.xpos[c_id].copy()
-        base_pos = self.data.xpos[b_id].copy()
+        origin = self._scene_pos(c_name, scene)
+        base_pos = self._scene_pos(b_name, scene)
         stack_dz = float(b_dims["half"][2] + c_dims["half"][2])
         goal = base_pos + np.array([0.0, 0.0, stack_dz + STACK_CLEARANCE_M])
 
-        blockers = self._corridor_blockers(goal[:2], ignore={c_name, b_name} | self._objects_below(b_name),
-                                            approach_dist=SIDE_APPROACH_M)
+        blockers = self._corridor_blockers(goal[:2], ignore={c_name, b_name} | self._objects_below(b_name, positions=scene),
+                                            approach_dist=SIDE_APPROACH_M, positions=scene)
         if blockers:
             return self._make_result("stack", error_code="BLOCKED_PATH",
                                      error_message=f"{blockers[0]} is in the way of the approach to {b_name}.")
@@ -1324,8 +1459,11 @@ class RobotAPI:
         eef = self.data.site_xpos[self._site_id].copy()
         off = self.data.xpos[c_id].copy() - eef
 
-        # ---- 3. re-read the tower (live) and place from the side -------------------
-        base_pos = self.data.xpos[b_id].copy()
+        # ---- 3. place from the side ------------------------------------------------
+        if not use_camera:
+            base_pos = self.data.xpos[b_id].copy()
+        # In camera mode `base_pos` is the pre-pick camera observation: the cube in
+        # the jaws blocks the view, and the look pose would open the gripper.
         goal = base_pos + np.array([0.0, 0.0, stack_dz + STACK_CLEARANCE_M])
         ok, step, mres = self._side_release(goal, off, steps=steps)
         if not ok:
@@ -1352,6 +1490,8 @@ class RobotAPI:
             "stacked": bool(stacked),
             "cube": c_name,
             "on": b_name,
+            "target_source": target_source,
+            "base_position": [round(float(v), 4) for v in base_pos],
             "cube_position": [round(float(v), 4) for v in cube_pos],
             "tower_top_z": round(float(cube_pos[2] + c_dims["half"][2]), 4),
             "xy_error_mm": round(xy_err * 1000, 1),
