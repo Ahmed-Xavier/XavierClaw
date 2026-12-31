@@ -19,7 +19,6 @@ from pupil_apriltags import Detector
 
 _MODEL_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
-    "simulation",
     "so_arm100",
     "interactive_scene.xml",
 )

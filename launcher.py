@@ -59,8 +59,11 @@ except ImportError:
 
 _ROOT = Path(__file__).resolve().parent
 _APP_DIR = _ROOT / "XavierClaw"
+_SIM_DIR = _ROOT / "simulation"
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
+if str(_SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(_SIM_DIR))
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
@@ -403,7 +406,7 @@ class ServiceManager:
     def start_flask(self) -> Tuple[bool, str]:
         """Launch server.py as a subprocess; wait until /state responds."""
         _LOG_DIR.mkdir(exist_ok=True)
-        server_py = _ROOT / "server.py"
+        server_py = _SIM_DIR / "server.py"
         if not server_py.exists():
             return False, f"server.py not found at {server_py}"
 
@@ -798,6 +801,8 @@ _COMMANDS: Dict[str, Tuple[str, str]] = {
     "/telegram": ("Show Telegram connectivity & status",     "_cmd_telegram"),
     "/quiet":    ("Mute heartbeat Telegram messages",         "_cmd_quiet"),
     "/unquiet":  ("Unmute heartbeat Telegram messages",       "_cmd_unquiet"),
+    "/approve":  ("Approve a staged XavierClaw file edit",     "_cmd_approve"),
+    "/deny":     ("Discard a staged XavierClaw file edit",     "_cmd_deny"),
     "/logs":     ("Live log viewer  (q to exit)",           "_cmd_logs"),
     "/convo":    ("Live conversation monitor  (q to exit)", "_cmd_convo"),
     "/model":    ("Show or change the active model",        "_cmd_model"),
@@ -859,7 +864,7 @@ class TerminalConsole:
             return
 
         method = getattr(self, entry[1])
-        if cmd in ("/model", "/telegram"):
+        if cmd in ("/model", "/telegram", "/approve", "/deny"):
             method(arg)
         else:
             method()
@@ -1068,6 +1073,18 @@ class TerminalConsole:
     def _cmd_unquiet(self) -> None:
         self._service._heartbeat.set_muted(False)
         print("  Heartbeat messages unmuted.")
+
+    def _cmd_approve(self, code: Optional[str]) -> None:
+        if self._service.agent is None:
+            print("  [error] Agent not running. Try /restart.")
+            return
+        print("  " + self._service.agent.approve_project_file_edit(code or "", TERMINAL_CHAT_ID))
+
+    def _cmd_deny(self, code: Optional[str]) -> None:
+        if self._service.agent is None:
+            print("  [error] Agent not running. Try /restart.")
+            return
+        print("  " + self._service.agent.deny_project_file_edit(code or "", TERMINAL_CHAT_ID))
 
     def _cmd_model(self, arg: Optional[str]) -> None:
         sm = self._service

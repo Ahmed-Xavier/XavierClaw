@@ -2,19 +2,20 @@
 
 Stored in data/memory_graph.json as [source, relation, target] links.
 
-    python memory_graph.py add Ahmed likes "short replies"
-    python memory_graph.py recall "what does Ahmed like?"
-    python memory_graph.py demo
+    python XavierClaw/memory_graph.py add Ahmed likes "short replies"
+    python XavierClaw/memory_graph.py recall "what does Ahmed like?"
+    python XavierClaw/memory_graph.py demo
 """
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
 from pathlib import Path
 
-PATH = Path(__file__).resolve().parent / "data" / "memory_graph.json"
+PATH = Path(__file__).resolve().parent.parent / "data" / "memory_graph.json"
 TOPIC = "/army/memory_graph"
 
 
@@ -27,7 +28,16 @@ def load(path=PATH):
 
 def add(source, relation, target, path=PATH):
     links = load(path)
-    link = [source.strip(), relation.strip(), target.strip()]
+    # Reuse the spelling of an existing node, so "ahmed" and "Ahmed" are one ball.
+    known = {n.lower(): n for s, _, t in links for n in (s, t)}
+
+    def node(name):
+        name = " ".join(name.split())
+        if name.lower() in ("i", "me", "user"):
+            name = "Ahmed"
+        return known.get(name.lower(), name)
+
+    link = [node(source), " ".join(relation.split()), node(target)]
     if link not in links:
         links.append(link)
         path = Path(path)
@@ -35,13 +45,19 @@ def add(source, relation, target, path=PATH):
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(links, indent=1, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)  # the viewer never reads a half-written file
+    return " ".join(link)
 
 
 def recall(text, limit=8, path=PATH):
-    """Links whose source or target is named in the text."""
+    """Newest links whose source or target is named in the text."""
     text = text.lower()
-    hits = [l for l in load(path) if l[0].lower() in text or l[2].lower() in text]
-    return hits[-limit:]
+    if re.search(r"\b(i|me|my)\b", text):
+        text += " ahmed"
+
+    def named(name):
+        return re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", text)
+
+    return [l for l in load(path) if named(l[0]) or named(l[2])][-limit:]
 
 
 def layout(links, steps=200):

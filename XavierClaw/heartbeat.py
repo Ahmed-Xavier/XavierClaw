@@ -15,12 +15,8 @@ from typing import Any, Callable, Optional
 import requests
 
 logger = logging.getLogger("Heartbeat")
-_ROOT = Path(__file__).resolve().parent
-_APP_DIR = _ROOT / "XavierClaw"
-if str(_APP_DIR) not in sys.path:
-    sys.path.insert(0, str(_APP_DIR))
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+_APP_DIR = Path(__file__).resolve().parent
+_ROOT = _APP_DIR.parent
 from config import TELEGRAM_OWNER_CHAT_ID
 
 HEARTBEAT_ENABLED = os.environ.get("XAVIERCLAW_HEARTBEAT", "1") != "0"

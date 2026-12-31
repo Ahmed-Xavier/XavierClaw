@@ -7,3 +7,7 @@ data/*.jsonl
 data/owner_chat.json
 logs/*
 !logs/.gitkeep
+!logs/repair_mcap.py
+!logs/MUJOCO_LOG.TXT
+data/memory_graph.json
+data/captures/

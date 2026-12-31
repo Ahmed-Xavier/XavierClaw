@@ -19,10 +19,16 @@ Handles:
 import json
 import logging
 import os
+import base64
+import difflib
+import hashlib
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -70,7 +76,10 @@ FAILURE_EXECUTION_INCOMPLETE = "EXECUTION_INCOMPLETE"  # limits reached before f
 FAILURE_FINAL_RESPONSE_FAILED = "FINAL_RESPONSE_FAILED"  # action OK, LLM reply timed out
 
 # Tool classification: observation probes vs motor actions
-OBSERVATION_TOOLS = {"state", "camera", "collisions"}
+OBSERVATION_TOOLS = {
+    "state", "camera", "top_camera", "laptop_camera", "topics", "collisions",
+    "read_project_file", "edit_project_file",
+}
 PHYSICAL_ACTION_TOOLS = {"move_to", "pick", "place", "gripper", "reset_home", "go_home", "scenario",
                          "stack", "build_tower"}
 LONG_RUNNING_TOOLS = {"stack", "build_tower"}
@@ -169,6 +178,9 @@ class RobotArmAgent:
 
         # Rolling conversation history: dict of chat_id -> list of message dicts
         self.histories: Dict[int, List[Dict[str, Any]]] = {}
+        self._app_dir = Path(__file__).resolve().parent
+        self._pending_file_edits: Dict[str, Dict[str, Any]] = {}
+        self._file_edit_lock = threading.RLock()
 
         # Reusable HTTP session for efficiency
         self.http_session = requests.Session()
@@ -184,6 +196,172 @@ class RobotArmAgent:
     # Argument Validation (intent-level rejection before Flask)
     # -----------------------------------------------------------------------
 
+    def _resolve_app_file(self, relative_path: str, *, must_exist: bool = True) -> Path:
+        """Resolve a user-facing file path inside XavierClaw/ and reject secrets."""
+        if not isinstance(relative_path, str) or not relative_path.strip():
+            raise ValueError("Provide a non-empty path relative to the XavierClaw folder.")
+        supplied = Path(relative_path.strip())
+        if supplied.is_absolute():
+            raise ValueError("Use a relative path inside the XavierClaw folder.")
+        candidate = (self._app_dir / supplied).resolve()
+        if candidate == self._app_dir or self._app_dir not in candidate.parents:
+            raise ValueError("That path is outside the XavierClaw folder.")
+        if any(part.lower() == ".env" for part in supplied.parts):
+            raise ValueError("Army cannot read or edit .env secret files.")
+        if any(part.lower() in (".git", "__pycache__") for part in supplied.parts):
+            raise ValueError("That internal folder is not available to file tools.")
+        if candidate.suffix.lower() not in {
+            ".py", ".md", ".json", ".txt", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"
+        } and candidate.name.lower() != ".env.example":
+            raise ValueError("File tools support project text and source files only.")
+        if candidate.is_symlink():
+            raise ValueError("File tools do not follow symbolic links.")
+        if must_exist and not candidate.is_file():
+            raise FileNotFoundError(f"File not found inside XavierClaw/: {relative_path}")
+        return candidate
+
+    def read_project_file(self, relative_path: str) -> Dict[str, Any]:
+        path = self._resolve_app_file(relative_path)
+        raw = path.read_bytes()
+        if len(raw) > 200_000:
+            raise ValueError("That file is over the 200 KB read limit.")
+        try:
+            content = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError("That file is not UTF-8 text.") from exc
+        if len(content) > 24_000:
+            content = content[:24_000] + "\n...[truncated at 24,000 characters]"
+        return {"success": True, "path": str(path.relative_to(self._app_dir)), "content": content}
+
+    def stage_project_file_edit(self, relative_path: str, content: str, chat_id: int) -> Dict[str, Any]:
+        path = self._resolve_app_file(relative_path)
+        if not isinstance(content, str) or len(content.encode("utf-8")) > 100_000:
+            raise ValueError("Proposed file content must be UTF-8 text no larger than 100 KB.")
+        old = path.read_text(encoding="utf-8-sig")
+        code = uuid.uuid4().hex[:8].upper()
+        relative = str(path.relative_to(self._app_dir))
+        diff = "".join(difflib.unified_diff(
+            old.splitlines(keepends=True), content.splitlines(keepends=True),
+            fromfile=f"a/{relative}", tofile=f"b/{relative}", n=3,
+        ))
+        with self._file_edit_lock:
+            now = time.monotonic()
+            self._pending_file_edits = {
+                key: pending for key, pending in self._pending_file_edits.items()
+                if pending["expires_at"] > now
+                and not (pending["chat_id"] == int(chat_id) and pending["path"] == relative)
+            }
+            self._pending_file_edits[code] = {
+                "path": relative,
+                "content": content,
+                "original_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "chat_id": int(chat_id),
+                "expires_at": now + 300.0,
+            }
+        preview = diff if len(diff) <= 12_000 else diff[:12_000] + "\n...[diff truncated]"
+        return {
+            "success": True,
+            "staged": True,
+            "path": relative,
+            "approval_code": code,
+            "expires_in_seconds": 300,
+            "diff": preview,
+            "message": f"Review this diff. To apply it, send /approve {code}; to discard it, send /deny {code}.",
+        }
+
+    def approve_project_file_edit(self, code: str, chat_id: int) -> str:
+        key = str(code or "").strip().upper()
+        with self._file_edit_lock:
+            now = time.monotonic()
+            self._pending_file_edits = {
+                pending_key: pending for pending_key, pending in self._pending_file_edits.items()
+                if pending["expires_at"] > now
+            }
+            if not key:
+                matches = [
+                    (pending_key, pending)
+                    for pending_key, pending in self._pending_file_edits.items()
+                    if pending["chat_id"] == int(chat_id)
+                ]
+                if not matches:
+                    return "There is no unexpired file edit waiting for approval in this chat."
+                if len(matches) > 1:
+                    codes = ", ".join(f"{pending_key} ({pending['path']})" for pending_key, pending in matches)
+                    return f"There are several pending edits. Specify the code: {codes}."
+                key, pending = matches[0]
+            else:
+                pending = self._pending_file_edits.get(key)
+            if pending is None:
+                return "No pending file edit matches that approval code, or it has expired."
+            if pending["chat_id"] != int(chat_id):
+                return "That approval code belongs to a different chat."
+            self._pending_file_edits.pop(key, None)
+
+        path = self._resolve_app_file(pending["path"])
+        if hashlib.sha256(path.read_bytes()).hexdigest() != pending["original_sha256"]:
+            return f"{pending['path']} changed after the diff was prepared. Ask Army to review it again."
+        temp_path = None
+        try:
+            fd, temp_path = tempfile.mkstemp(prefix=".army-edit-", suffix=".tmp", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+                stream.write(pending["content"])
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, path)
+            temp_path = None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+        return f"Approved and saved {pending['path']}."
+
+    def deny_project_file_edit(self, code: str, chat_id: int) -> str:
+        key = str(code or "").strip().upper()
+        with self._file_edit_lock:
+            now = time.monotonic()
+            self._pending_file_edits = {
+                pending_key: pending for pending_key, pending in self._pending_file_edits.items()
+                if pending["expires_at"] > now
+            }
+            if not key:
+                matches = [
+                    (pending_key, pending)
+                    for pending_key, pending in self._pending_file_edits.items()
+                    if pending["chat_id"] == int(chat_id)
+                ]
+                if not matches:
+                    return "There is no unexpired file edit waiting in this chat."
+                if len(matches) > 1:
+                    codes = ", ".join(f"{pending_key} ({pending['path']})" for pending_key, pending in matches)
+                    return f"There are several pending edits. Specify the code: {codes}."
+                key, pending = matches[0]
+            else:
+                pending = self._pending_file_edits.get(key)
+            if pending is None:
+                return "No pending file edit matches that code, or it has expired."
+            if pending["chat_id"] != int(chat_id):
+                return "That approval code belongs to a different chat."
+            self._pending_file_edits.pop(key, None)
+        return f"Discarded the proposed edit to {pending['path']}."
+
+    def _capture_laptop_camera(self, camera_index: int = 0) -> Dict[str, Any]:
+        import cv2
+
+        captures_dir = self._app_dir.parent / "data" / "captures"
+        captures_dir.mkdir(parents=True, exist_ok=True)
+        image_path = captures_dir / f"laptop_camera_{time.time_ns()}.jpg"
+        capture = cv2.VideoCapture(int(camera_index), cv2.CAP_DSHOW)
+        try:
+            if not capture.isOpened():
+                raise RuntimeError(f"Could not open laptop camera index {camera_index}.")
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                raise RuntimeError("The laptop camera opened but returned no image.")
+            if not cv2.imwrite(str(image_path), frame):
+                raise RuntimeError("Could not save the laptop camera image.")
+        finally:
+            capture.release()
+        return {"success": True, "camera": "laptop", "path": str(image_path)}
+
     def validate_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
         """Validate tool arguments against required types and physical envelope.
 
@@ -196,10 +374,37 @@ class RobotArmAgent:
         """
         valid_tools = {
             "move_to", "pick", "place", "gripper", "stack", "build_tower",
-            "state", "camera", "reset_home", "go_home", "scenario", "collisions"
+            "state", "camera", "top_camera", "laptop_camera", "topics", "collisions",
+            "read_project_file", "edit_project_file", "reset_home", "go_home", "scenario", "remember"
         }
         if tool_name not in valid_tools:
             return False, f"Unknown tool '{tool_name}'. Available tools: {sorted(list(valid_tools))}"
+
+        if tool_name == "remember":
+            for key in ("subject", "relation", "object"):
+                value = arguments.get(key)
+                if not isinstance(value, str) or not value.strip() or len(value) > 60:
+                    return False, f"remember needs '{key}' as a short text (1 to 60 characters)."
+            return True, None
+
+        if tool_name == "read_project_file":
+            if not isinstance(arguments.get("path"), str):
+                return False, "read_project_file needs a relative path inside XavierClaw/."
+            return True, None
+
+        if tool_name == "edit_project_file":
+            if not isinstance(arguments.get("path"), str) or not isinstance(arguments.get("content"), str):
+                return False, "edit_project_file needs a relative path and complete replacement text."
+            return True, None
+
+        if tool_name == "laptop_camera":
+            try:
+                index = int(arguments.get("camera_index", 0))
+            except (TypeError, ValueError):
+                return False, "camera_index must be an integer from 0 to 4."
+            if not 0 <= index <= 4:
+                return False, "camera_index must be an integer from 0 to 4."
+            arguments["camera_index"] = index
 
         # Coordinate-based tools: move_to, place
         if tool_name in ("move_to", "place"):
@@ -305,36 +510,53 @@ class RobotArmAgent:
     # Flask REST Invocation
     # -----------------------------------------------------------------------
 
-    def execute_flask_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Send HTTP request to the Flask robot arm server.
+    def execute_flask_tool(
+        self, tool_name: str, arguments: Dict[str, Any], chat_id: int = 0,
+    ) -> Dict[str, Any]:
+        """Run a local capability or send a request to the robot API.
 
-        Handles network errors, timeouts, and non-200 responses gracefully.
-        Returns the JSON dict from Flask, or an error dict on failure.
+        Handles local file/camera tools and Flask network errors gracefully.
         """
         endpoint = f"{self.flask_url}/{tool_name}"
         t0 = time.time()
         http_status = None
         result = None
         try:
-            if tool_name in ("state", "camera", "collisions"):
-                resp = self.http_session.get(endpoint, timeout=FLASK_TIMEOUT_SECONDS)
+            if tool_name == "remember":
+                # Handled here, not by the robot server.
+                import memory_graph
+                fact = memory_graph.add(arguments["subject"], arguments["relation"], arguments["object"])
+                result = {"success": True, "action": "remember", "result": fact, "error": None}
+            elif tool_name == "read_project_file":
+                result = self.read_project_file(arguments["path"])
+            elif tool_name == "edit_project_file":
+                result = self.stage_project_file_edit(
+                    arguments["path"], arguments["content"], chat_id,
+                )
+            elif tool_name == "laptop_camera":
+                result = self._capture_laptop_camera(arguments.get("camera_index", 0))
             else:
-                timeout_s = FLASK_LONG_TIMEOUT_SECONDS if tool_name in LONG_RUNNING_TOOLS else FLASK_TIMEOUT_SECONDS
-                resp = self.http_session.post(endpoint, json=arguments, timeout=timeout_s)
+                if tool_name in ("state", "camera", "top_camera", "topics", "collisions"):
+                    if tool_name == "top_camera":
+                        endpoint = f"{self.flask_url}/camera/top"
+                    resp = self.http_session.get(endpoint, timeout=FLASK_TIMEOUT_SECONDS)
+                else:
+                    timeout_s = FLASK_LONG_TIMEOUT_SECONDS if tool_name in LONG_RUNNING_TOOLS else FLASK_TIMEOUT_SECONDS
+                    resp = self.http_session.post(endpoint, json=arguments, timeout=timeout_s)
 
-            http_status = getattr(resp, "status_code", None)
-            if resp.status_code == 200:
-                try:
-                    result = resp.json()
-                except Exception:
-                    result = {"status": "ok", "raw_response": resp.text}
-            else:
-                try:
-                    err_json = resp.json()
-                    err_msg = err_json.get("error", resp.text)
-                except Exception:
-                    err_msg = resp.text
-                result = {"error": f"Robot arm server error (HTTP {resp.status_code}): {err_msg}"}
+                http_status = getattr(resp, "status_code", None)
+                if resp.status_code == 200:
+                    try:
+                        result = resp.json()
+                    except Exception:
+                        result = {"status": "ok", "raw_response": resp.text}
+                else:
+                    try:
+                        err_json = resp.json()
+                        err_msg = err_json.get("error", resp.text)
+                    except Exception:
+                        err_msg = resp.text
+                    result = {"error": f"Robot arm server error (HTTP {resp.status_code}): {err_msg}"}
 
         except requests.exceptions.ConnectionError:
             result = {"error": f"Failed to connect to robot arm server at {self.flask_url}. Is server.py running?"}
@@ -348,12 +570,30 @@ class RobotArmAgent:
                 import army_log
                 is_err = isinstance(result, dict) and "error" in result
                 kind = "error" if is_err else "tool"
+                logged_arguments = arguments
+                logged_result = result
+                if tool_name == "edit_project_file":
+                    logged_arguments = {
+                        "path": arguments.get("path"),
+                        "content_chars": len(str(arguments.get("content", ""))),
+                    }
+                    logged_result = {
+                        "success": bool(isinstance(result, dict) and result.get("success")),
+                        "staged": bool(isinstance(result, dict) and result.get("staged")),
+                        "path": result.get("path") if isinstance(result, dict) else None,
+                    }
+                elif tool_name == "read_project_file" and isinstance(result, dict):
+                    logged_result = {
+                        "success": result.get("success"),
+                        "path": result.get("path"),
+                        "content_chars": len(result.get("content", "")),
+                    }
                 army_log.log("/army/tools", kind, {
                     "name": tool_name,
-                    "arguments": arguments,
+                    "arguments": logged_arguments,
                     "ms": duration_ms,
                     "http_status": http_status,
-                    "response": result,
+                    "response": logged_result,
                 })
             except Exception:
                 pass
@@ -369,6 +609,7 @@ class RobotArmAgent:
         round_num: Optional[int] = None,
         chat_id: int = 0,
         *,
+        image_paths: Optional[List[str]] = None,
         temperature_override: Optional[float] = None,
         think_override: Optional[bool] = None,
         include_tools: bool = True,
@@ -380,12 +621,39 @@ class RobotArmAgent:
         t0 = time.time()
         provider = "ollama" if force_ollama else self.provider
         call_model = OLLAMA_MODEL if force_ollama else self.ollama_model
+        payload_messages = [dict(message) for message in messages]
+        if image_paths:
+            encoded_images = []
+            for image_path in image_paths:
+                path = Path(image_path)
+                if path.is_file():
+                    encoded_images.append((path.suffix.lower(), base64.b64encode(path.read_bytes()).decode("ascii")))
+            user_idx = next(
+                (i for i in range(len(payload_messages) - 1, -1, -1)
+                 if payload_messages[i].get("role") == "user"),
+                None,
+            )
+            if encoded_images and user_idx is not None:
+                if provider == "ollama":
+                    payload_messages[user_idx]["images"] = [data for _, data in encoded_images]
+                else:
+                    old_content = payload_messages[user_idx].get("content", "")
+                    content = old_content if isinstance(old_content, list) else [
+                        {"type": "text", "text": str(old_content)}
+                    ]
+                    mime = {".png": "image/png", ".webp": "image/webp"}
+                    for suffix, data in encoded_images:
+                        content.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime.get(suffix, 'image/jpeg')};base64,{data}"},
+                        })
+                    payload_messages[user_idx]["content"] = content
 
         if provider == "nvidia":
             if not NVIDIA_API_KEY:
                 raise RuntimeError("NVIDIA_API_KEY is missing from XavierClaw/.env.")
             openai_messages = []
-            for item in messages:
+            for item in payload_messages:
                 converted = {k: v for k, v in item.items() if k != "thinking"}
                 if item.get("role") == "tool":
                     converted.pop("name", None)
@@ -426,7 +694,7 @@ class RobotArmAgent:
         else:
             payload = {
                 "model": call_model,
-                "messages": messages,
+                "messages": payload_messages,
                 "stream": False,
                 "think": self.ollama_think if think_override is None else think_override,
                 "options": {
@@ -440,6 +708,33 @@ class RobotArmAgent:
             headers = {"Content-Type": "application/json"}
         request_id = uuid.uuid4().hex
         request_body = json.dumps(payload, ensure_ascii=False)
+        logged_payload = json.loads(request_body)
+        for message in logged_payload.get("messages", []):
+            if "images" in message:
+                message["images"] = ["<camera image omitted from telemetry>"] * len(message["images"])
+            if message.get("role") == "tool" and message.get("name") in (
+                "read_project_file", "edit_project_file",
+            ):
+                message["content"] = "<project file contents omitted from telemetry>"
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        part["image_url"] = {"url": "<camera image omitted from telemetry>"}
+            for call in message.get("tool_calls", []) or []:
+                function = call.get("function", {}) if isinstance(call, dict) else {}
+                if function.get("name") == "edit_project_file":
+                    arguments = function.get("arguments", {})
+                    if isinstance(arguments, str):
+                        try:
+                            arguments = json.loads(arguments)
+                        except json.JSONDecodeError:
+                            arguments = {}
+                    function["arguments"] = {
+                        "path": arguments.get("path"),
+                        "content": "<omitted from telemetry>",
+                        "content_chars": len(str(arguments.get("content", ""))),
+                    }
 
         # Publish the complete JSON request body sent to Ollama. The same
         # request_id is attached to the response and usage events for tracing.
@@ -453,7 +748,7 @@ class RobotArmAgent:
                 "payload_json_bytes": len(request_body.encode("utf-8")),
                 "message_count": len(messages),
                 "tool_count": len(payload.get("tools") or []),
-                "request": payload,
+                "request": logged_payload,
             })
         except Exception:
             pass
@@ -621,6 +916,35 @@ class RobotArmAgent:
             cutoff_idx = user_indices[-MAX_HISTORY_TURNS]
             trimmed_messages = messages[cutoff_idx:]
             self.histories[chat_id] = [system_msg] + trimmed_messages
+
+    @staticmethod
+    def _memory_context(user_text: str) -> Optional[str]:
+        """Return graph-memory links relevant to a message, without changing user text."""
+        try:
+            import memory_graph
+            links = memory_graph.recall(user_text)
+        except Exception:
+            logger.warning("Memory recall failed.", exc_info=True)
+            return None
+        if not links:
+            return None
+        return "; ".join(" ".join(link) for link in links)
+
+    def _history_with_memory_context(
+        self, history: List[Dict[str, Any]], memory_context: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Add relevant saved memories to a temporary system message for this call."""
+        if not memory_context or not history:
+            return history
+        messages = [dict(message) for message in history]
+        system_content = str(messages[0].get("content", ""))
+        messages[0]["content"] = (
+            system_content
+            + "\n\nRelevant saved graph memory (private context; do not repeat or list it "
+              "unless the user asks about saved memories):\n"
+            + memory_context
+        )
+        return messages
 
     # -----------------------------------------------------------------------
     # Context-window protection
@@ -853,10 +1177,25 @@ class RobotArmAgent:
                 "physical_tool_calls": int,         # robot actions executed
             }
         """
+        command = user_text.strip().split()
+        if command and command[0].lower() in ("/approve", "/deny"):
+            if len(command) > 2:
+                reply = f"Use {command[0].lower()} with at most one approval code."
+            elif command[0].lower() == "/approve":
+                reply = self.approve_project_file_edit(command[1] if len(command) == 2 else "", chat_id)
+            else:
+                reply = self.deny_project_file_edit(command[1] if len(command) == 2 else "", chat_id)
+            return {
+                "reply": reply, "photos": [], "tool_calls": [], "error": None,
+                "failure_type": None, "agent_rounds": 0, "physical_tool_calls": 0,
+                "physical_actions": 0, "observation_calls": 0,
+            }
+
         start_time = datetime.now(timezone.utc).isoformat()
         history = self._get_history(chat_id)
 
-        # Append incoming user turn
+        # Keep the user's text intact; relevant graph memories go in temporary system context.
+        memory_context = self._memory_context(user_text)
         history.append({"role": "user", "content": user_text})
 
         tool_calls_executed: List[Dict[str, Any]] = []
@@ -870,6 +1209,7 @@ class RobotArmAgent:
         empty_retry_used = False
         failed_action_attempts: Dict[str, int] = {}
         blocked_repeats = 0
+        pending_vision_images: List[str] = []
 
         # ---------------------------------------------------------------
         # Phase 8 — bounded loop with two distinct limits:
@@ -880,10 +1220,17 @@ class RobotArmAgent:
             self._compact_active_turn_history(history)
             agent_rounds += 1
             self._current_round = agent_rounds
+            images_for_round = pending_vision_images
+            pending_vision_images = []
 
             # Phase 9 — call Ollama; distinguish timeout from other errors
             try:
-                ollama_resp = self._call_ollama(history, round_num=agent_rounds, chat_id=chat_id)
+                ollama_resp = self._call_ollama(
+                    self._history_with_memory_context(history, memory_context),
+                    round_num=agent_rounds, chat_id=chat_id,
+                    image_paths=images_for_round,
+                    force_ollama=bool(images_for_round),
+                )
             except RuntimeError as e:
                 err_str = str(e)
                 if "timed out" in err_str.lower():
@@ -956,7 +1303,12 @@ class RobotArmAgent:
                 agent_rounds += 1
                 self._current_round = agent_rounds
                 try:
-                    ollama_resp = self._call_ollama(history, round_num=agent_rounds, chat_id=chat_id)
+                    ollama_resp = self._call_ollama(
+                        self._history_with_memory_context(history, memory_context),
+                        round_num=agent_rounds, chat_id=chat_id,
+                        image_paths=images_for_round,
+                        force_ollama=bool(images_for_round),
+                    )
                 except RuntimeError as e:
                     err_str = str(e)
                     failure_type = (
@@ -1065,6 +1417,18 @@ class RobotArmAgent:
 
                     # Phase 9/10 — Validate arguments BEFORE touching Flask
                     is_valid, err_msg = self.validate_tool_call(tool_name, arguments)
+                    if tool_name == "laptop_camera":
+                        user_request = user_text.lower()
+                        explicit_camera_request = (
+                            "webcam" in user_request or "web cam" in user_request
+                            or (
+                                "camera" in user_request
+                                and any(term in user_request for term in ("laptop", "computer", "built-in", "pc camera"))
+                            )
+                        )
+                        if not explicit_camera_request:
+                            is_valid = False
+                            err_msg = "Use the laptop camera only after the user explicitly asks for the laptop camera or webcam."
                     if not is_valid:
                         tool_result = {
                             "success": False,
@@ -1093,7 +1457,7 @@ class RobotArmAgent:
                                 pass
 
                         # Execute the Flask endpoint
-                        flask_res = self.execute_flask_tool(tool_name, arguments)
+                        flask_res = self.execute_flask_tool(tool_name, arguments, chat_id=chat_id)
                         tool_result = flask_res
 
                         # Determine physical success / failure type
@@ -1134,20 +1498,33 @@ class RobotArmAgent:
                         else:
                             observation_calls_count += 1
 
+                        trace_arguments = arguments
+                        trace_response = tool_result
+                        if tool_name == "edit_project_file":
+                            trace_arguments = {
+                                "path": arguments.get("path"),
+                                "content_chars": len(str(arguments.get("content", ""))),
+                            }
+                            trace_response = {
+                                "success": bool(isinstance(tool_result, dict) and tool_result.get("success")),
+                                "staged": bool(isinstance(tool_result, dict) and tool_result.get("staged")),
+                                "path": tool_result.get("path") if isinstance(tool_result, dict) else None,
+                            }
                         tool_calls_executed.append({
                             "name": tool_name,
-                            "arguments": arguments,
+                            "arguments": trace_arguments,
                             "valid": True,
                             "tool_success": tool_success,
                             "failure_type": tc_failure_type,
-                            "response": tool_result,
+                            "response": trace_response,
                         })
 
-                        # If camera snapshot was taken, collect image path
-                        if tool_name == "camera" and isinstance(flask_res, dict) and "path" in flask_res:
+                        # Keep snapshots for delivery and use their pixels for the next vision turn.
+                        if tool_name in ("camera", "top_camera", "laptop_camera") and isinstance(flask_res, dict) and "path" in flask_res:
                             cam_path = flask_res["path"]
                             if os.path.exists(cam_path):
                                 photos_captured.append(cam_path)
+                                pending_vision_images.append(cam_path)
 
                     # Feed tool observation back to model
                     history.append({

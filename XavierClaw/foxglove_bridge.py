@@ -70,6 +70,7 @@ _cached_scene_static = None
 _cached_perception_msgs: Dict[str, Any] = {}
 _perception_captured_at: Optional[float] = None
 _cached_images: Dict[str, Any] = {}  # topic -> CompressedImage msg
+_published_topics: Dict[str, str] = {}
 
 _live_thread = None
 _live_running = False
@@ -127,8 +128,19 @@ def get_captured_messages():
         return list(_capture_deque)
 
 
+def get_published_topics() -> list:
+    """Return topics observed by this bridge since startup."""
+    with _lock:
+        return [
+            {"topic": topic, "encoding": encoding}
+            for topic, encoding in sorted(_published_topics.items())
+        ]
+
+
 def publish_msg(topic: str, msg: Any) -> None:
     """Publish a raw Foxglove message object."""
+    with _lock:
+        _published_topics[topic] = type(msg).__name__
     if not _enabled:
         return
     with _lock:
@@ -146,6 +158,8 @@ def publish_msg(topic: str, msg: Any) -> None:
 
 def publish_json(topic: str, kind: str, data: Dict[str, Any], source: str = "server") -> None:
     """Publish a structured JSON envelope message."""
+    with _lock:
+        _published_topics[topic] = "json"
     if not _enabled:
         return
     envelope = {
@@ -714,7 +728,7 @@ def start(model, port: Optional[int] = None, log_port: Optional[int] = None) -> 
         record_opt = os.environ.get("XAVIERCLAW_RECORD", "1")
         if record_opt != "0":
             try:
-                log_dir = Path("logs")
+                log_dir = Path(__file__).resolve().parent.parent / "logs"
                 log_dir.mkdir(exist_ok=True)
                 timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
                 mcap_path = str(log_dir / f"army_{timestamp_str}.mcap")

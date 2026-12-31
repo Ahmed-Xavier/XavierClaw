@@ -4,7 +4,7 @@ Thin HTTP client only: it must never import RobotAPI, otherwise a second
 MuJoCo viewer would be created. Start server.py (or launcher.py) first.
 
 Run standalone:
-    python mcp_arm_server.py
+    python XavierClaw/mcp_arm_server.py
 """
 
 import os
@@ -16,7 +16,7 @@ from mcp.server.fastmcp import FastMCP
 
 # Reuse the canonical safety limits used by the Python agent.  The MCP path is
 # an independent entry point, so it must enforce the same gates itself.
-_AGENT_DIR = Path(__file__).resolve().parent / "XavierClaw"
+_AGENT_DIR = Path(__file__).resolve().parent
 if str(_AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(_AGENT_DIR))
 

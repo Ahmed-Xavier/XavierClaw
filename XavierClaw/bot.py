@@ -894,6 +894,17 @@ class TelegramBotRunner:
                     q.task_done()
                     continue
 
+                if command in ("/approve", "/deny"):
+                    parts = user_text.strip().split()
+                    code = parts[1] if len(parts) == 2 else ""
+                    if command == "/approve":
+                        reply = self.agent.approve_project_file_edit(code, chat_id)
+                    else:
+                        reply = self.agent.deny_project_file_edit(code, chat_id)
+                    self.client.send_message(chat_id, reply)
+                    q.task_done()
+                    continue
+
                 if self.event_bus:
                     self.event_bus.emit("agent_start", "telegram", {
                         "text": user_text,

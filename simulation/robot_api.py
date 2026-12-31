@@ -40,9 +40,14 @@ import mujoco
 import mujoco.viewer
 from PIL import Image
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_APP_DIR = os.path.join(_PROJECT_ROOT, "XavierClaw")
+for _path in (_PROJECT_ROOT, _APP_DIR):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
 _MODEL_PATH = os.path.join(
     os.path.dirname(__file__),
-    "simulation",
     "so_arm100",
     "interactive_scene.xml",
 )
@@ -922,7 +927,7 @@ class RobotAPI:
         from perception import TopCameraPerception
         from sim_camera import SimTopCamera
 
-        tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+        tools_dir = os.path.join(_PROJECT_ROOT, "tools")
         with open(os.path.join(tools_dir, "look_pose.json"), "r", encoding="utf-8") as fh:
             self._vision_look_qpos = json.load(fh)["qpos"]
         self._vision_cam = SimTopCamera(self.model, self.data, depth_noise_sigma=0.0)
@@ -988,7 +993,8 @@ class RobotAPI:
             return np.asarray(positions[canon], dtype=np.float64)
         return self.data.xpos[self._registered_objects[canon]["body_id"]].copy()
 
-    def pick(self, target="cube", approach_dist=0.06, hover_height=0.08, steps=80):
+    def pick(self, target="cube", approach_dist=0.06, hover_height=0.08, steps=80,
+             camera_position=None):
         """Pick up an object (cube or sphere) with a horizontal side approach.
 
         HIGH-LEVEL DETERMINISTIC SKILL.  The LLM calls pick(); all motion
@@ -1032,6 +1038,15 @@ class RobotAPI:
         if self.pick_source == "mujoco":
             target_source = "mujoco"
             obj_pos = self.data.xpos[obj_body_id].copy()
+        elif camera_position is not None:
+            target_source = "camera_snapshot"
+            obj_pos = np.asarray(camera_position, dtype=np.float64).reshape(-1)
+            if obj_pos.size < 3 or not np.all(np.isfinite(obj_pos[:3])):
+                return self._make_result(
+                    "pick", error_code="INVALID_ARGUMENT",
+                    error_message="camera_position must contain three finite coordinates.",
+                )
+            obj_pos = obj_pos[:3].copy()
         else:
             target_source = "camera"
             obj_pos, v_code, v_msg = self._locate_object_by_camera(obj_name)
@@ -1446,10 +1461,16 @@ class RobotAPI:
                                          error_message=f"Tower position for {b_name}: {msg}")
 
         # ---- 1. side grasp ---------------------------------------------------------
-        # Start from the raised home pose: swinging straight from the tower to the next
-        # cube at low height can sweep through it and knock it over.
-        self.reset_home(steps=steps * 2)
-        pick_res = self.pick(c_name)
+        # Camera observation returns the arm to home and already measured this cube.
+        # Reuse that snapshot so pick() doesn't fold and observe a second time.
+        if not use_camera:
+            # Without a camera observation, start from home to avoid sweeping low
+            # across the tower while reaching for the next cube.
+            self.reset_home(steps=steps * 2)
+        pick_res = self.pick(
+            c_name,
+            camera_position=scene.get(c_name) if use_camera else None,
+        )
         if not pick_res["success"]:
             err = pick_res.get("error") or {}
             return self._make_result("stack", result={"failed_step": "pick", "cube": c_name, "on": b_name},

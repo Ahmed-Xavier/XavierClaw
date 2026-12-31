@@ -166,6 +166,63 @@
   {
     "type": "function",
     "function": {
+      "name": "top_camera",
+      "description": "Capture one still image from the simulation's overhead top camera. Use only when the user asks you to inspect or show the simulated workspace. The image is provided to the local Ollama vision model for analysis and the snapshot is returned to the user. This does not move the arm.",
+      "parameters": {"type": "object", "properties": {}, "required": []}
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "laptop_camera",
+      "description": "Capture one still image from the user's laptop camera and provide it to the local Ollama vision model. Use this only after the user explicitly asks you to use the laptop/webcam camera. Never capture in the background or infer permission from unrelated requests. The snapshot is returned to the user.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "camera_index": {"type": "integer", "minimum": 0, "maximum": 4, "default": 0, "description": "OpenCV camera index; use 0 unless the user specifies another camera."}
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "topics",
+      "description": "List the Foxglove topics currently observed by the running bridge, including each topic's message encoding. Use when the user asks what topics are available.",
+      "parameters": {"type": "object", "properties": {}, "required": []}
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "read_project_file",
+      "description": "Read a UTF-8 text file under the XavierClaw app folder. Pass a path relative to that folder, such as agent.py or SOUL.md. Never read .env or files outside the app folder. Use only when the user asks about a project file or the task requires inspecting it.",
+      "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string", "description": "Relative path inside XavierClaw/, for example agent.py or tests/test_agent.py."}},
+        "required": ["path"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit_project_file",
+      "description": "Prepare a full-file replacement for an existing UTF-8 text file under the XavierClaw app folder. This tool only stages a proposed edit; it does not write the file. Show the returned diff and approval code to the user, then wait for /approve CODE before writing. If exactly one edit is pending in that chat, bare /approve applies it. Never claim the file changed before approval. The user can reject it with /deny CODE (or bare /deny when only one edit is pending). Never edit .env or files outside the app folder.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "Relative path inside XavierClaw/."},
+          "content": {"type": "string", "description": "Complete proposed UTF-8 text for the file after the edit."}
+        },
+        "required": ["path", "content"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "reset_home",
       "description": "Return the arm to its default home resting position. Safe to call at any time. success=true returns the home end-effector position. Does not affect the gripper state.",
       "parameters": {
@@ -224,6 +281,35 @@
         "type": "object",
         "properties": {},
         "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "remember",
+      "description": "Save one lasting fact to your graph memory as subject, relation, object. Call it when the user tells you something about themselves, people, preferences or projects, or asks you to remember something. Example: subject='Ahmed', relation='likes', object='robots'. Do NOT save object positions, what you are holding, commands, or questions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "Who or what the fact is about. The user is 'Ahmed'."
+          },
+          "relation": {
+            "type": "string",
+            "description": "Short link, e.g. 'likes', 'works on', 'studies at'."
+          },
+          "object": {
+            "type": "string",
+            "description": "The other thing, a few words."
+          }
+        },
+        "required": [
+          "subject",
+          "relation",
+          "object"
+        ]
       }
     }
   }

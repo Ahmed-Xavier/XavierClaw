@@ -1,8 +1,8 @@
 """Repair MCAP files that were not closed cleanly (Foxglove says "too large").
 
 Usage (from the XavierClaw folder, with the .venv active or any Python with `pip install mcap`):
-    python repair_mcap.py logs            # repair every broken .mcap in logs/
-    python repair_mcap.py logs\army_20261211_025427.mcap
+    python logs/repair_mcap.py logs            # repair every broken .mcap in logs/
+    python logs/repair_mcap.py logs\army_20261211_025427.mcap
 
 Good files are skipped. Broken files give a new file named *_repaired.mcap
 next to the original. The original is never changed.

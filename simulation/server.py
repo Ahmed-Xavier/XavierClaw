@@ -25,7 +25,7 @@ Errors return {"error": "<message>"} with HTTP 400 on unexpected exceptions.
 
 Run
 ---
-    python server.py
+    python simulation/server.py
 
 The server binds to 0.0.0.0:8765.  debug=False and use_reloader=False are
 required: the Werkzeug reloader would fork a second process and instantiate a
@@ -40,6 +40,14 @@ import time
 import cv2
 from flask import Flask, jsonify, request
 import numpy as np
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+_APP_DIR = _ROOT / "XavierClaw"
+for _path in (_ROOT, _APP_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 from robot_api import RobotAPI
 
@@ -321,6 +329,29 @@ def camera():
         return _err(e)
 
 
+@app.route("/camera/top", methods=["GET"])
+def top_camera():
+    """Capture a one-shot image from the simulation's overhead camera."""
+    try:
+        captures_dir = _ROOT / "data" / "captures"
+        captures_dir.mkdir(parents=True, exist_ok=True)
+        image_path = captures_dir / f"top_camera_{time.time_ns()}.png"
+        robot.save_camera_image(str(image_path), camera_name="top_camera")
+        return _ok({"path": str(image_path), "camera": "top_camera"})
+    except Exception as e:
+        return _err(e)
+
+
+@app.route("/topics", methods=["GET"])
+def topics():
+    """List Foxglove topics observed by the running bridge."""
+    try:
+        import foxglove_bridge
+        return _ok({"topics": foxglove_bridge.get_published_topics()})
+    except Exception as e:
+        return _err(e)
+
+
 # ---------------------------------------------------------------------------
 # Additional endpoints
 # ---------------------------------------------------------------------------
@@ -390,8 +421,8 @@ def perceive():
             _sim_cam = SimTopCamera(robot.model, robot.data, depth_noise_sigma=0.0)
             _perception = TopCameraPerception()
 
-        tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
-        look_pose_path = os.path.join(tools_dir, "look_pose.json")
+        tools_dir = _ROOT / "tools"
+        look_pose_path = tools_dir / "look_pose.json"
         with open(look_pose_path, "r", encoding="utf-8") as fh:
             look_qpos = json.load(fh)["qpos"]
 
