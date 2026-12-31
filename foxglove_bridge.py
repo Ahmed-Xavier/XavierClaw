@@ -753,6 +753,9 @@ def start(model, port: Optional[int] = None, log_port: Optional[int] = None) -> 
             _live_thread = threading.Thread(target=_live_render_loop, daemon=True)
             _live_thread.start()
 
+        import memory_graph
+        memory_graph.start(publish_msg)
+
         atexit.register(stop)
 
 
